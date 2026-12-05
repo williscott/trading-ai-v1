@@ -417,8 +417,15 @@ function Spark({ data, width = 80, height = 18 }: { data: number[]; width?: numb
     .join(" ");
   const up = data[data.length - 1] >= data[0];
   return (
-    <svg className="spark" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden>
-      <polyline points={points} fill="none" stroke={up ? "var(--green)" : "var(--red)"} strokeWidth="1.2" />
+    <svg
+      className="spark"
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      style={{ color: up ? "var(--green)" : "var(--red)" }}
+      aria-hidden
+    >
+      <polyline points={points} fill="none" stroke="currentColor" strokeWidth="1.4" />
     </svg>
   );
 }

@@ -70,6 +70,10 @@ lib/adapters/        The four adapter interfaces + demo implementations
 lib/sim/             Seeded RNG, the 12 agents, and the simulation engine
 ```
 
+## Going live
+
+See [docs/GOING-LIVE.md](docs/GOING-LIVE.md) for a phased plan to move from this demo to real data and, eventually, real money.
+
 ## Disclaimer
 
 This is a simulation for demonstration only. Prices, wallets, holders and fills are generated locally. It does not connect to any exchange and is not financial advice.
