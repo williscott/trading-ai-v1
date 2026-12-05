@@ -19,6 +19,8 @@ export interface EngineStats {
   resized: number;
   hardStops: number;
   btcCuts: number;
+  /** Buy signals rejected because a BTC drawdown cut was active. */
+  btcBlocked: number;
   fills: number;
   /** Cumulative risk decisions per rule (BTC cut counts per position reduced). */
   ruleHits: Record<RiskRuleId, number>;

@@ -43,7 +43,7 @@ All thresholds live in `RISK_CONFIG`.
 2. **FOMO holder guard.** An entry is rejected if the token's holder count grew **≥ 30% over the last 10 ticks**.
 3. **Tiered sizing with a market-cap cap.** Low / medium / high conviction = **5% / 8% / 40% of equity**. The size is capped so that total holdings in the token stay at or below **3% of its market cap**, and by available cash.
 4. **Hard stop.** Any position at **−20%** from entry is closed in full.
-5. **BTC drawdown cut.** When BTC falls **1.5%** below its 30-tick high, every open position is cut by **50%**. The rule fires once per drop and re-arms when BTC is back within 0.75% of its high.
+5. **BTC drawdown cut.** When BTC falls **1.5%** below its 30-tick high, every open position is cut by **50%**. While the cut is active, new buys are rejected so the cut isn't bought straight back. The rule fires once per drop and re-arms (and buying resumes) when BTC is back within 0.75% of its high.
 
 Portfolio rules (4, 5) run before new entries on each tick. A position closed by the hard stop is not also cut by rule 5.
 

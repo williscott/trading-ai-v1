@@ -65,6 +65,7 @@ export class SimulationEngine {
     resized: 0,
     hardStops: 0,
     btcCuts: 0,
+    btcBlocked: 0,
     fills: 0,
     ruleHits: { COPY_MIN_SIZE: 0, FOMO_HOLDER_GUARD: 0, POSITION_SIZING: 0, HARD_STOP: 0, BTC_DRAWDOWN_CUT: 0 },
     ledgerHeight: 0,
@@ -169,6 +170,7 @@ export class SimulationEngine {
         this.stats.approved += 1;
       } else if (d.action === "approve") this.stats.approved += 1;
       else if (d.action === "close" && d.rule === "HARD_STOP") this.stats.hardStops += 1;
+      if (d.action === "reject" && d.rule === "BTC_DRAWDOWN_CUT") this.stats.btcBlocked += 1;
       this.stats.lastDecision = `${d.rule} ${d.action.toUpperCase()} ${d.symbol}`;
       telemetry.metric(`Risk.${d.rule}.${d.action}`, 1);
       telemetry.emit({

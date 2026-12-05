@@ -40,7 +40,10 @@ export interface RiskConfig {
   sizing: Record<Conviction, number> & { maxMcapPct: number };
   /** Rule 4: close a position when it is down this much from entry. */
   hardStopPct: number;
-  /** Rule 5: cut every position by reduceFraction when BTC falls dropPct from its rolling high. */
+  /**
+   * Rule 5: cut every position by reduceFraction when BTC falls dropPct from its rolling high,
+   * and reject new buys until BTC is back within rearmPct of that high.
+   */
   btcCut: { dropPct: number; windowTicks: number; reduceFraction: number; rearmPct: number };
 }
 
@@ -68,6 +71,15 @@ export class DefaultRiskEngine implements RiskEngine {
 
     const token = market.tokens.find((t) => t.symbol === signal.symbol);
     if (!token) return reject("POSITION_SIZING", `Unknown symbol ${signal.symbol}`);
+
+    // Rule 5 (entry side): no new buys while a BTC drawdown cut is active, so the
+    // 50% cut isn't immediately bought back. Lifts when the latch re-arms.
+    if (this.btcCutActive) {
+      return reject(
+        "BTC_DRAWDOWN_CUT",
+        `New buys paused until BTC is within ${pct(cfg.btcCut.rearmPct)} of its ${cfg.btcCut.windowTicks}-tick high`,
+      );
+    }
 
     // Rule 1: copy trades must mirror a leader trade of at least $100.
     if (signal.source === "copy") {

@@ -34,7 +34,7 @@ const RULES: { id: RiskRuleId; name: string; desc: string }[] = [
   {
     id: "BTC_DRAWDOWN_CUT",
     name: "5 · BTC drawdown cut",
-    desc: `Cut all exposure ${RISK_CONFIG.btcCut.reduceFraction * 100}% when BTC drops ${RISK_CONFIG.btcCut.dropPct * 100}% from its ${RISK_CONFIG.btcCut.windowTicks}-tick high.`,
+    desc: `Cut all exposure ${RISK_CONFIG.btcCut.reduceFraction * 100}% when BTC drops ${RISK_CONFIG.btcCut.dropPct * 100}% from its ${RISK_CONFIG.btcCut.windowTicks}-tick high, and pause new buys until it recovers.`,
   },
 ];
 
@@ -109,8 +109,8 @@ export default function Terminal() {
 
       {view.btcCutActive && (
         <div className="banner">
-          BTC DRAWDOWN CUT ACTIVE: exposure was cut {RISK_CONFIG.btcCut.reduceFraction * 100}%. Re-arms when BTC is within{" "}
-          {RISK_CONFIG.btcCut.rearmPct * 100}% of its high.
+          BTC DRAWDOWN CUT ACTIVE: exposure was cut {RISK_CONFIG.btcCut.reduceFraction * 100}% and new buys are paused until BTC is back
+          within {RISK_CONFIG.btcCut.rearmPct * 100}% of its high.
         </div>
       )}
 
@@ -258,7 +258,7 @@ export default function Terminal() {
           <h2>
             <span>Risk decisions</span>
             <span>
-              {view.stats.hardStops} stops · {view.stats.btcCuts} BTC cuts
+              {plural(view.stats.hardStops, "stop")} · {plural(view.stats.btcCuts, "BTC cut")}
             </span>
           </h2>
           <div className="body scroll-260">
@@ -423,9 +423,15 @@ function Spark({ data, width = 80, height = 18 }: { data: number[]; width?: numb
   );
 }
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 function ruleHitLabel(view: EngineView, id: RiskRuleId): string {
-  const n = view.stats.ruleHits[id];
-  if (id === "BTC_DRAWDOWN_CUT") return `${view.stats.btcCuts} triggers · ${n} cuts`;
-  if (id === "POSITION_SIZING") return `${n} sized · ${view.stats.resized} capped`;
-  return `${n} hits`;
+  const s = view.stats;
+  const n = s.ruleHits[id];
+  if (id === "BTC_DRAWDOWN_CUT") {
+    const cuts = n - s.btcBlocked;
+    return `${plural(s.btcCuts, "trigger")} · ${plural(cuts, "cut")} · ${s.btcBlocked} blocked`;
+  }
+  if (id === "POSITION_SIZING") return `${n} sized · ${s.resized} capped`;
+  return plural(n, "hit");
 }
