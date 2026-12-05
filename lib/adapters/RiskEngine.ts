@@ -7,6 +7,7 @@ import type {
   PortfolioState,
   RiskDecision,
   RiskRuleId,
+  Instrument,
   RiskCheck,
   TradeSignal,
 } from "../types";
@@ -37,7 +38,7 @@ export interface RiskEngine {
 export interface RiskConfig {
   /** Rule 1: ignore copy trades whose leader trade is below this USD size. */
   copyMinUsd: number;
-  /** Rule 2: block entries into tokens whose holder count is surging. */
+  /** Rule 2: block crypto entries whose holder count is surging. */
   fomo: { lookbackTicks: number; maxHolderGrowthPct: number };
   /** Rule 3: conviction-tiered sizing as % of equity, capped at % of market cap. */
   sizing: Record<Conviction, number> & { maxMcapPct: number };
@@ -90,6 +91,11 @@ export function cloneConfig(c: RiskConfig): RiskConfig {
   return { ...c, fomo: { ...c.fomo }, sizing: { ...c.sizing }, btcCut: { ...c.btcCut } };
 }
 
+/** Spend at most this share of cash on one entry, leaving room for slippage. */
+const CASH_BUFFER = 0.995;
+/** Skip dust orders. */
+const MIN_ORDER_USD = 50;
+
 export class DefaultRiskEngine implements RiskEngine {
   /** Latched once a BTC drop triggers, so the cut happens once per drop. */
   private btcCutActive = false;
@@ -117,23 +123,24 @@ export class DefaultRiskEngine implements RiskEngine {
     const reject = (rule: RiskRuleId, detail: string): EntryEvaluation => {
       checks.push({ rule, outcome: "fail", detail });
       decisions.push(this.decision(rule, "reject", signal.symbol, detail, { signalId: signal.id }));
-      return { approved: false, notional: 0, decisions, checks };
+      return { approved: false, notional: 0, qty: 0, decisions, checks };
     };
 
-    const token = market.tokens.find((t) => t.symbol === signal.symbol);
-    if (!token) return reject("POSITION_SIZING", `Unknown symbol ${signal.symbol}`);
+    const inst = market.instruments.find((t) => t.symbol === signal.symbol);
+    if (!inst) return reject("POSITION_SIZING", `Unknown symbol ${signal.symbol}`);
 
-    // Rule 5 (entry side): no new buys while a BTC drawdown cut is active, so the
-    // cut isn't immediately bought back. Lifts when the latch re-arms.
-    if (this.btcCutActive) {
+    // Rule 5 (entry side): no new crypto-linked buys while a BTC drawdown cut is
+    // active, so the cut isn't immediately bought back. Lifts when the latch re-arms.
+    if (!inst.cryptoLinked) {
+      checks.push({ rule: "BTC_DRAWDOWN_CUT", outcome: "n/a", detail: `${inst.product} is not crypto-linked` });
+    } else if (this.btcCutActive) {
       return reject(
         "BTC_DRAWDOWN_CUT",
         `New buys paused until BTC is within ${pct(cfg.btcCut.rearmPct)} of its ${cfg.btcCut.windowTicks}-tick high`,
       );
-    }
-    pass("BTC_DRAWDOWN_CUT", "No BTC drawdown cut active, buying allowed");
+    } else pass("BTC_DRAWDOWN_CUT", "No BTC drawdown cut active, buying allowed");
 
-    // Rule 1: copy trades must mirror a leader trade of at least the minimum.
+    // Rule 1: copy trades (crypto wallets) must mirror a leader trade of at least the minimum.
     if (signal.source === "copy") {
       const src = signal.copySourceUsd ?? 0;
       if (src < cfg.copyMinUsd) {
@@ -145,55 +152,85 @@ export class DefaultRiskEngine implements RiskEngine {
     }
 
     // Rule 2: FOMO holder guard. Block if holders grew too fast in the lookback window.
-    const growth = holderGrowth(token.holderHistory, cfg.fomo.lookbackTicks);
-    if (growth >= cfg.fomo.maxHolderGrowthPct) {
-      return reject(
+    // Only crypto has holder data.
+    if (!inst.holderHistory) {
+      checks.push({ rule: "FOMO_HOLDER_GUARD", outcome: "n/a", detail: `No holder data for ${inst.product.toLowerCase()}s` });
+    } else {
+      const growth = holderGrowth(inst.holderHistory, cfg.fomo.lookbackTicks);
+      if (growth >= cfg.fomo.maxHolderGrowthPct) {
+        return reject(
+          "FOMO_HOLDER_GUARD",
+          `Holders +${pct(growth)} in ${cfg.fomo.lookbackTicks} ticks (limit ${pct(cfg.fomo.maxHolderGrowthPct)})`,
+        );
+      }
+      pass(
         "FOMO_HOLDER_GUARD",
-        `Holders +${pct(growth)} in ${cfg.fomo.lookbackTicks} ticks (limit ${pct(cfg.fomo.maxHolderGrowthPct)})`,
+        `Holders ${growth >= 0 ? "+" : "-"}${pct(Math.abs(growth))} in ${cfg.fomo.lookbackTicks} ticks, under the ${pct(cfg.fomo.maxHolderGrowthPct)} limit`,
       );
     }
-    pass(
-      "FOMO_HOLDER_GUARD",
-      `Holders ${growth >= 0 ? "+" : "-"}${pct(Math.abs(growth))} in ${cfg.fomo.lookbackTicks} ticks, under the ${pct(cfg.fomo.maxHolderGrowthPct)} limit`,
-    );
 
-    // Rule 3: tiered % of equity by conviction, capped at a % of market cap
-    // (including what we already hold in that token) and by available cash.
+    // Rule 3: tiered % of equity by conviction, sized on full contract value
+    // (no leverage). Crypto is also capped at a % of market cap (including what we
+    // already hold). Everything is capped by cash, leaving room for slippage.
+    // Lot-based products round down to whole contracts / shares / micro lots.
     const equity = portfolioEquity(market, portfolio);
     const tierPct = cfg.sizing[signal.conviction];
     const desired = equity * tierPct;
-    const held = portfolio.positions.filter((p) => p.symbol === token.symbol).reduce((sum, p) => sum + p.qty * token.price, 0);
-    const mcapRoom = Math.max(0, token.marketCap * cfg.sizing.maxMcapPct - held);
-    const notional = Math.min(desired, mcapRoom, portfolio.cash);
+    const unitValue = inst.price * inst.multiplier;
+    const held = portfolio.positions.filter((p) => p.symbol === inst.symbol).reduce((sum, p) => sum + p.qty * unitValue, 0);
+    const mcapRoom = inst.marketCap !== undefined ? Math.max(0, inst.marketCap * cfg.sizing.maxMcapPct - held) : Infinity;
+    const cashRoom = portfolio.cash * CASH_BUFFER;
+    const allowed = Math.min(desired, mcapRoom, cashRoom);
 
-    if (notional < 1) {
-      const why = mcapRoom < 1 ? `already at ${pct(cfg.sizing.maxMcapPct)} of market cap` : "no cash available";
-      return reject("POSITION_SIZING", `Size 0: ${why}`);
+    if (allowed < MIN_ORDER_USD) {
+      const why =
+        mcapRoom < MIN_ORDER_USD
+          ? `already at ${pct(cfg.sizing.maxMcapPct)} of market cap`
+          : cashRoom < MIN_ORDER_USD
+            ? "not enough cash"
+            : "below minimum order";
+      return reject("POSITION_SIZING", `Size ${usd(allowed)} under ${usd(MIN_ORDER_USD)} minimum: ${why}`);
     }
 
-    if (notional < desired) {
-      const capBy = notional === mcapRoom ? `${pct(cfg.sizing.maxMcapPct)} mcap cap (${usd(mcapRoom)})` : "available cash";
-      const detail = `${signal.conviction} tier ${pct(tierPct)} = ${usd(desired)} -> ${usd(notional)} by ${capBy}`;
+    let qty = allowed / unitValue;
+    if (inst.lotStep > 0) {
+      qty = Math.floor(qty / inst.lotStep) * inst.lotStep;
+      if (qty <= 0) {
+        const one = unitValue * inst.lotStep;
+        return reject("POSITION_SIZING", `1 ${lotName(inst)} = ${usd(one)}, more than the ${usd(allowed)} allowed`);
+      }
+    }
+    const notional = qty * unitValue;
+    const lotNote = inst.lotStep > 0 ? ` (${fmtQty(qty, inst)})` : "";
+
+    if (allowed < desired || notional < desired * 0.98) {
+      const capBy =
+        allowed === mcapRoom
+          ? `${pct(cfg.sizing.maxMcapPct)} mcap cap (${usd(mcapRoom)})`
+          : allowed === cashRoom
+            ? "available cash"
+            : `whole ${lotName(inst)}s`;
+      const detail = `${signal.conviction} tier ${pct(tierPct)} = ${usd(desired)} -> ${usd(notional)}${lotNote} by ${capBy}`;
       checks.push({ rule: "POSITION_SIZING", outcome: "capped", detail });
       decisions.push(this.decision("POSITION_SIZING", "resize", signal.symbol, detail, { signalId: signal.id }));
     } else {
-      const detail = `${signal.conviction} tier ${pct(tierPct)} of equity = ${usd(notional)}`;
+      const detail = `${signal.conviction} tier ${pct(tierPct)} of equity = ${usd(notional)}${lotNote}`;
       pass("POSITION_SIZING", detail);
       decisions.push(this.decision("POSITION_SIZING", "approve", signal.symbol, detail, { signalId: signal.id }));
     }
-    return { approved: true, notional, decisions, checks };
+    return { approved: true, notional, qty, decisions, checks };
   }
 
   evaluatePortfolio(market: MarketSnapshot, portfolio: PortfolioState): PortfolioEvaluation {
     const cfg = this.cfg;
     const decisions: RiskDecision[] = [];
     const exits: ExitInstruction[] = [];
-    const prices = new Map(market.tokens.map((t) => [t.symbol, t.price]));
+    const bySymbol = new Map(market.instruments.map((t) => [t.symbol, t]));
 
     // Rule 4: -20% hard stop, full close.
     const stopped = new Set<string>();
     for (const p of portfolio.positions) {
-      const px = prices.get(p.symbol);
+      const px = bySymbol.get(p.symbol)?.price;
       if (px === undefined) continue;
       const ret = px / p.entryPrice - 1;
       if (ret <= cfg.hardStopPct) {
@@ -204,18 +241,19 @@ export class DefaultRiskEngine implements RiskEngine {
       }
     }
 
-    // Rule 5: BTC drops 1.5% from its rolling high -> cut all exposure by 50%, once per drop.
+    // Rule 5: BTC drops from its rolling high -> cut crypto-linked exposure, once per drop.
     const drawdown = btcDrawdown(market.btc.history, cfg.btcCut.windowTicks);
     if (!this.btcCutActive && drawdown >= cfg.btcCut.dropPct) {
       this.btcCutActive = true;
-      const detail = `BTC -${pct(drawdown)} from ${cfg.btcCut.windowTicks}-tick high; cutting exposure ${pct(cfg.btcCut.reduceFraction)}`;
-      for (const p of portfolio.positions) {
+      const detail = `BTC -${pct(drawdown)} from ${cfg.btcCut.windowTicks}-tick high; cutting crypto exposure ${pct(cfg.btcCut.reduceFraction)}`;
+      const linked = portfolio.positions.filter((p) => bySymbol.get(p.symbol)?.cryptoLinked);
+      for (const p of linked) {
         if (stopped.has(p.id)) continue;
         exits.push({ positionId: p.id, symbol: p.symbol, fraction: cfg.btcCut.reduceFraction, rule: "BTC_DRAWDOWN_CUT", detail });
         decisions.push(this.decision("BTC_DRAWDOWN_CUT", "reduce", p.symbol, detail, { positionId: p.id }));
       }
-      if (portfolio.positions.length === 0) {
-        decisions.push(this.decision("BTC_DRAWDOWN_CUT", "reduce", "BTC", `${detail} (no open positions)`));
+      if (linked.length === 0) {
+        decisions.push(this.decision("BTC_DRAWDOWN_CUT", "reduce", "BTC", `${detail} (no crypto positions)`));
       }
     } else if (this.btcCutActive && drawdown < cfg.btcCut.rearmPct) {
       this.btcCutActive = false;
@@ -240,8 +278,27 @@ export function portfolioEquity(market: MarketSnapshot, portfolio: PortfolioStat
 }
 
 export function portfolioExposure(market: MarketSnapshot, portfolio: PortfolioState): number {
-  const prices = new Map(market.tokens.map((t) => [t.symbol, t.price]));
-  return portfolio.positions.reduce((sum, p) => sum + p.qty * (prices.get(p.symbol) ?? p.entryPrice), 0);
+  const bySymbol = new Map(market.instruments.map((t) => [t.symbol, t]));
+  return portfolio.positions.reduce((sum, p) => {
+    const inst = bySymbol.get(p.symbol);
+    return sum + p.qty * (inst?.price ?? p.entryPrice) * (inst?.multiplier ?? 1);
+  }, 0);
+}
+
+/** "contract", "share", "micro lot" or "unit". */
+export function lotName(inst: Instrument): string {
+  if (inst.assetClass === "future") return "contract";
+  if (inst.assetClass === "stock") return "share";
+  if (inst.assetClass === "forex") return "micro lot";
+  return "unit";
+}
+
+/** Quantity in the product's own units, e.g. "3 contracts", "12 micro lots (12,000 units)". */
+export function fmtQty(qty: number, inst: Instrument): string {
+  if (inst.lotStep === 0) return qty.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  const lots = Math.round(qty / inst.lotStep);
+  const name = `${lotName(inst)}${lots === 1 ? "" : "s"}`;
+  return inst.lotStep === 1 ? `${lots} ${name}` : `${lots} ${name} (${qty.toLocaleString("en-US")} units)`;
 }
 
 /** Fractional growth of holders over the last `lookback` ticks. */

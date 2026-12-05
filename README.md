@@ -20,6 +20,29 @@ MarketStreamProvider ──► 12 agents ──► RiskEngine ──► paper fi
 
 Agents can only **propose** buy signals. The RiskEngine approves, resizes or rejects every entry and can force exits on open positions. All of it runs in the browser from a seeded random walk (`lib/sim/rng.ts`), so a given seed replays identically.
 
+## Markets (all simulated)
+
+| Class | Instruments | Traded in |
+|-------|-------------|-----------|
+| Crypto | 8 tokens (ORCA … MOTH) | fractional units |
+| Stocks | 6 fictional companies (NVLX, ORBT, VOLT, MRDN, HELX, KRMA) | whole shares |
+| Futures | US 500 index ($50/pt) and **micro** ($5/pt), crude oil (1,000 bbl) and **micro** (100 bbl), gold **micro** (10 oz), Bitcoin **nano** (1/100 BTC) | whole contracts |
+| Forex | EUR/USD, GBP/USD, AUD/USD, NZD/USD | micro lots (1,000 units) |
+
+Stock and futures names are made up; forex pairs are real currencies with simulated prices. Positions are sized on **full contract value with no leverage**, so a $300K standard index contract is rejected while its $30K micro version can fit. Futures trade 24/7 here; real markets have trading hours.
+
+How the rules apply across classes:
+
+| Rule | Crypto | Stocks | Futures | Forex |
+|------|--------|--------|---------|-------|
+| 1 Copy trade ≥ $100 | yes | – | – | – |
+| 2 FOMO holder guard | yes | – | – | – |
+| 3 Tiered sizing 5/8/40% | yes, + 3% mcap cap | yes | yes | yes |
+| 4 −20% hard stop | yes | yes | yes | yes |
+| 5 BTC drop → 50% cut + pause | yes | – | Bitcoin nano only | – |
+
+**Time exit (strategy, not a risk rule):** any position held 60 ticks is closed so cash keeps cycling; otherwise low-volatility stocks and FX would rarely hit the −20% stop and cash would stay locked. Orders under $50 are skipped.
+
 ## Features
 
 - **Equity / P&L chart:** the last 600 ticks of equity against the starting-cash line, with red markers where the BTC drawdown cut fired, plus high, low and max drawdown.
@@ -30,15 +53,15 @@ Agents can only **propose** buy signals. The RiskEngine approves, resizes or rej
 
 | ID | Role | Emits signals |
 |----|------|---------------|
-| SCOUT | Market scanner (top movers) | no |
-| WHALE | Copy trader mirroring mock leader wallets | yes (`copy`) |
-| MOMO | Momentum breakout (> 6% in 5 ticks) | yes |
-| REVERT | Mean reversion (> 8% below 20-tick mean) | yes |
-| PULSE | Mock social sentiment | yes |
+| SCOUT | Market scanner: most unusual move, in σ, across all classes | no |
+| WHALE | Copy trader mirroring mock crypto wallets | yes (`copy`) |
+| MOMO | Momentum: 5-tick move above 3σ for that instrument (all classes) | yes |
+| REVERT | Mean reversion: 2.3σ below the 20-tick mean (all classes) | yes |
+| PULSE | Mock social sentiment (crypto + stocks) | yes |
 | HOLDR | Holder-flow analyst, flags FOMO surges | no |
-| DEPTH | Liquidity / market-cap cap monitor | no |
-| ARB | Mock cross-venue spread | yes |
-| MACRO | BTC sentinel (drawdown from rolling high) | no |
+| DEPTH | Liquidity: crypto mcap cap and largest contract size | no |
+| ARB | Mock cross-venue spread (all classes) | yes |
+| MACRO | BTC sentinel, plus index / oil / gold futures trends (medium or high conviction) | yes |
 | GUARD | Risk officer, reports risk decisions | no |
 | EXEC | Paper execution, reports fills | no |
 | AUDIT | Ledger auditor, verifies the hash chain | no |

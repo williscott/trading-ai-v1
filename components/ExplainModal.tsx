@@ -1,4 +1,6 @@
-import type { LedgerEntry, RiskCheck, RiskRuleId } from "@/lib/types";
+import type { Instrument, LedgerEntry, RiskCheck, RiskRuleId } from "@/lib/types";
+import { MAX_HOLD_TICKS } from "@/lib/sim/engine";
+import { fmtQty } from "@/lib/adapters/RiskEngine";
 import Modal from "./Modal";
 
 const RULE_NAMES: Record<RiskRuleId, string> = {
@@ -19,19 +21,34 @@ const SOURCE_NAMES: Record<string, string> = {
 
 const usd = (n: number, d = 2) =>
   `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`;
-const px = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(4) : n.toPrecision(4));
-const qty = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
+const genericPx = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(4) : n.toPrecision(4));
 
 /** Plain-English explanation of one ledger entry. */
-export default function ExplainModal({ entry, chainValid, onClose }: { entry: LedgerEntry; chainValid: boolean; onClose: () => void }) {
+export default function ExplainModal({
+  entry,
+  instrument,
+  chainValid,
+  onClose,
+}: {
+  entry: LedgerEntry;
+  instrument?: Instrument;
+  chainValid: boolean;
+  onClose: () => void;
+}) {
   const o = entry.order;
+  const px = (n: number) =>
+    instrument
+      ? n.toLocaleString("en-US", { minimumFractionDigits: instrument.decimals, maximumFractionDigits: instrument.decimals })
+      : genericPx(n);
+  const qtyText = instrument ? fmtQty(o.qty, instrument) : o.qty.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  const what = instrument ? `${instrument.product.toLowerCase()} ${o.symbol}` : o.symbol;
   const c = o.context;
   const isBuy = o.side === "buy";
 
   let summary: string;
   if (isBuy) {
     const why = c?.source ? (SOURCE_NAMES[c.source] ?? c.source) : "a signal";
-    summary = `Agent ${o.agentId} wanted to buy ${o.symbol} because of ${why}${c?.conviction ? ` (${c.conviction} conviction)` : ""}. The risk engine checked every rule below, then bought ${usd(o.notional)} of paper ${o.symbol}.`;
+    summary = `Agent ${o.agentId} wanted to buy ${o.symbol} because of ${why}${c?.conviction ? ` (${c.conviction} conviction)` : ""}. The risk engine checked every rule below, then bought ${qtyText} of paper ${what} worth ${usd(o.notional)}.`;
   } else {
     const share =
       c?.fraction !== undefined
@@ -39,7 +56,9 @@ export default function ExplainModal({ entry, chainValid, onClose }: { entry: Le
           ? "the whole position"
           : `${Math.round(c.fraction * 100)}% of the position`
         : "part of the position";
-    summary = `The risk engine forced a sale of ${share} in ${o.symbol} because the ${o.rule ? RULE_NAMES[o.rule] : "risk"} rule triggered. No agent asked for this sale.`;
+    summary = o.rule
+      ? `The risk engine forced a sale of ${share} in ${what} because the ${RULE_NAMES[o.rule]} rule triggered. No agent asked for this sale.`
+      : `The strategy closed ${share} in ${what} after holding it for ${MAX_HOLD_TICKS} ticks, to free up cash for new trades. This is a time exit, not a risk rule.`;
   }
 
   return (
@@ -60,14 +79,19 @@ export default function ExplainModal({ entry, chainValid, onClose }: { entry: Le
           ))}
         </ul>
       ) : (
-        <p className="muted">No check details recorded for this trade.</p>
+        <p className="muted">
+          {isBuy ? "No check details recorded for this trade." : "None: this was a strategy time exit, not a risk rule."}
+        </p>
       )}
 
       <h3>Fill (simulated)</h3>
       <dl className="facts">
         <dt>Quantity</dt>
         <dd>
-          {qty(o.qty)} {o.symbol}
+          {qtyText} {o.symbol}
+          {instrument && instrument.multiplier !== 1 && (
+            <span className="muted"> (${instrument.multiplier.toLocaleString("en-US")} per 1.0 price move)</span>
+          )}
         </dd>
         <dt>Fill price</dt>
         <dd>

@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { SimulationEngine, STARTING_CASH, type EngineView } from "@/lib/sim/engine";
-import { DefaultRiskEngine, RISK_CONFIG, type RiskConfig } from "@/lib/adapters/RiskEngine";
-import type { LedgerEntry, RiskRuleId } from "@/lib/types";
+import { MAX_HOLD_TICKS, SimulationEngine, STARTING_CASH, type EngineView } from "@/lib/sim/engine";
+import { DefaultRiskEngine, RISK_CONFIG, fmtQty, lotName, type RiskConfig } from "@/lib/adapters/RiskEngine";
+import type { AssetClass, Instrument, LedgerEntry, RiskRuleId } from "@/lib/types";
 import EquityChart from "./EquityChart";
 import ExplainModal from "./ExplainModal";
 import SettingsModal from "./SettingsModal";
@@ -14,32 +14,46 @@ const usd = (n: number, digits = 0) =>
   `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 const pct = (n: number, digits = 1) => `${n >= 0 ? "+" : ""}${(n * 100).toFixed(digits)}%`;
 const px = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(3) : n.toPrecision(3));
+/** Price with the instrument's own decimals (forex 5, stocks 2, ...). */
+const fmtPrice = (n: number, inst?: Instrument) =>
+  inst ? n.toLocaleString("en-US", { minimumFractionDigits: inst.decimals, maximumFractionDigits: inst.decimals }) : px(n);
+
+const ASSET_TABS: { id: "all" | AssetClass; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "crypto", label: "Crypto" },
+  { id: "stock", label: "Stocks" },
+  { id: "future", label: "Futures" },
+  { id: "forex", label: "Forex" },
+];
 const time = (ts: number) => new Date(ts).toLocaleTimeString("en-US", { hour12: false });
 /** Fraction -> percent number without float noise (0.07 -> 7). */
 const p100 = (n: number) => +(n * 100).toFixed(2);
+/** $30.1M, $412K, $950 */
+const compactUsd = (n: number) =>
+  n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `$${Math.round(n / 1e3)}K` : `$${Math.round(n).toLocaleString("en-US")}`;
 const cls = (n: number) => (n > 0 ? "up" : n < 0 ? "down" : "muted");
 
 const rulesFor = (cfg: RiskConfig): { id: RiskRuleId; name: string; desc: string }[] => [
   {
     id: "COPY_MIN_SIZE",
-    name: "1 · Copy trade minimum",
+    name: "1 · Copy trade minimum (crypto)",
     desc: `Ignore copy trades unless the leader's trade is ≥ ${usd(cfg.copyMinUsd)}.`,
   },
   {
     id: "FOMO_HOLDER_GUARD",
-    name: "2 · FOMO holder guard",
+    name: "2 · FOMO holder guard (crypto)",
     desc: `Block entries when holders grew ≥ ${p100(cfg.fomo.maxHolderGrowthPct)}% within ${cfg.fomo.lookbackTicks} ticks.`,
   },
   {
     id: "POSITION_SIZING",
-    name: "3 · Tiered sizing + mcap cap",
-    desc: `Low/medium/high conviction = ${p100(cfg.sizing.low)}/${p100(cfg.sizing.medium)}/${p100(cfg.sizing.high)}% of equity, capped at ${p100(cfg.sizing.maxMcapPct)}% of token market cap.`,
+    name: "3 · Tiered sizing (all) + mcap cap (crypto)",
+    desc: `Low/medium/high conviction = ${p100(cfg.sizing.low)}/${p100(cfg.sizing.medium)}/${p100(cfg.sizing.high)}% of equity on full contract value, in whole shares / contracts / micro lots. Crypto is also capped at ${p100(cfg.sizing.maxMcapPct)}% of market cap.`,
   },
-  { id: "HARD_STOP", name: "4 · Hard stop", desc: `Close any position at ${p100(cfg.hardStopPct)}% from entry.` },
+  { id: "HARD_STOP", name: "4 · Hard stop (all)", desc: `Close any position at ${p100(cfg.hardStopPct)}% from entry.` },
   {
     id: "BTC_DRAWDOWN_CUT",
-    name: "5 · BTC drawdown cut",
-    desc: `Cut all exposure ${p100(cfg.btcCut.reduceFraction)}% when BTC drops ${p100(cfg.btcCut.dropPct)}% from its ${cfg.btcCut.windowTicks}-tick high, and pause new buys until it recovers.`,
+    name: "5 · BTC drawdown cut (crypto + BTC futures)",
+    desc: `Cut crypto-linked exposure ${p100(cfg.btcCut.reduceFraction)}% when BTC drops ${p100(cfg.btcCut.dropPct)}% from its ${cfg.btcCut.windowTicks}-tick high, and pause new buys until it recovers.`,
   },
 ];
 
@@ -50,6 +64,7 @@ export default function Terminal() {
   const [seed, setSeed] = useState(42);
   const [showSettings, setShowSettings] = useState(false);
   const [explain, setExplain] = useState<LedgerEntry | null>(null);
+  const [assetTab, setAssetTab] = useState<"all" | AssetClass>("all");
   // Custom risk settings survive Reset, so the new run uses them too.
   const riskConfigRef = useRef<RiskConfig>(RISK_CONFIG);
 
@@ -90,7 +105,13 @@ export default function Terminal() {
 
   const engine = engineRef.current;
   const pnl = view.equity - STARTING_CASH;
-  const prices = new Map(view.market.tokens.map((t) => [t.symbol, t.price]));
+  const bySymbol = new Map(view.market.instruments.map((t) => [t.symbol, t]));
+  const exposureByClass: Partial<Record<AssetClass, number>> = {};
+  for (const p of view.portfolio.positions) {
+    const inst = bySymbol.get(p.symbol);
+    if (!inst) continue;
+    exposureByClass[inst.assetClass] = (exposureByClass[inst.assetClass] ?? 0) + p.qty * inst.price * inst.multiplier;
+  }
   const cfg = view.riskConfig;
   const RULES = rulesFor(cfg);
 
@@ -131,8 +152,8 @@ export default function Terminal() {
 
       {view.btcCutActive && (
         <div className="banner">
-          BTC DRAWDOWN CUT ACTIVE: exposure was cut {p100(cfg.btcCut.reduceFraction)}% and new buys are paused until BTC is back within{" "}
-          {p100(cfg.btcCut.rearmPct)}% of its high.
+          BTC DRAWDOWN CUT ACTIVE: crypto exposure was cut {p100(cfg.btcCut.reduceFraction)}% and new crypto buys are paused until BTC is
+          back within {p100(cfg.btcCut.rearmPct)}% of its high.
         </div>
       )}
 
@@ -176,50 +197,78 @@ export default function Terminal() {
         <section className="panel span-7">
           <h2>
             <span>Market (mock)</span>
-            <span>{view.market.tokens.length} tokens</span>
+            <span>{view.market.instruments.length} instruments · 4 asset classes</span>
           </h2>
           <div className="body">
-            <table>
-              <thead>
-                <tr>
-                  <th>Token</th>
-                  <th>Price</th>
-                  <th>5t</th>
-                  <th>Trend</th>
-                  <th>Mcap</th>
-                  <th>{p100(cfg.sizing.maxMcapPct)}% cap</th>
-                  <th>Holders</th>
-                  <th>Δ holders {cfg.fomo.lookbackTicks}t</th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.market.tokens.map((t) => {
-                  const h = t.priceHistory;
-                  const r5 = h.length > 5 ? h[h.length - 1] / h[h.length - 6] - 1 : 0;
-                  const hh = t.holderHistory;
-                  const hg = hh.length > 1 ? hh[hh.length - 1] / hh[Math.max(0, hh.length - 1 - cfg.fomo.lookbackTicks)] - 1 : 0;
-                  return (
-                    <tr key={t.symbol}>
-                      <td>
-                        <strong>{t.symbol}</strong> <span className="muted">{t.name}</span>
-                      </td>
-                      <td>{px(t.price)}</td>
-                      <td className={cls(r5)}>{pct(r5)}</td>
-                      <td>
-                        <Spark data={h} />
-                      </td>
-                      <td>{usd(t.marketCap)}</td>
-                      <td className="muted">{usd(t.marketCap * cfg.sizing.maxMcapPct)}</td>
-                      <td>{t.holders.toLocaleString("en-US")}</td>
-                      <td className={hg >= cfg.fomo.maxHolderGrowthPct ? "down" : "muted"}>
-                        {pct(hg)}
-                        {hg >= cfg.fomo.maxHolderGrowthPct ? " FOMO" : ""}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <div className="tabs" role="tablist" aria-label="Asset class">
+              {ASSET_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={assetTab === tab.id}
+                  className={assetTab === tab.id ? "tab active" : "tab"}
+                  onClick={() => setAssetTab(tab.id)}
+                >
+                  {tab.label}
+                  <span className="tab-count">
+                    {tab.id === "all"
+                      ? view.market.instruments.length
+                      : view.market.instruments.filter((t) => t.assetClass === tab.id).length}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="scroll-320">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th>Type</th>
+                    <th>Price</th>
+                    <th>5t</th>
+                    <th>Trend</th>
+                    <th title="Crypto: the most the market-cap rule allows. Others: value of the smallest tradable lot.">
+                      Max size / 1 lot
+                    </th>
+                    <th>Holders Δ {cfg.fomo.lookbackTicks}t</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {view.market.instruments
+                    .filter((t) => assetTab === "all" || t.assetClass === assetTab)
+                    .map((t) => {
+                      const h = t.priceHistory;
+                      const r5 = h.length > 5 ? h[h.length - 1] / h[h.length - 6] - 1 : 0;
+                      const hh = t.holderHistory;
+                      const hg =
+                        hh && hh.length > 1 ? hh[hh.length - 1] / hh[Math.max(0, hh.length - 1 - cfg.fomo.lookbackTicks)] - 1 : null;
+                      return (
+                        <tr key={t.symbol}>
+                          <td>
+                            <strong>{t.symbol}</strong> <span className="muted">{t.name}</span>
+                          </td>
+                          <td>
+                            <span className={`pill ${t.assetClass}`}>{t.product}</span>
+                          </td>
+                          <td>{fmtPrice(t.price, t)}</td>
+                          <td className={cls(r5)}>{pct(r5, t.assetClass === "forex" ? 2 : 1)}</td>
+                          <td>
+                            <Spark data={h} />
+                          </td>
+                          <td className="muted">
+                            {t.marketCap !== undefined
+                              ? `${compactUsd(t.marketCap * cfg.sizing.maxMcapPct)} cap`
+                              : `${usd(t.price * t.multiplier * (t.lotStep || 1))} per ${lotName(t)}`}
+                          </td>
+                          <td className={hg !== null && hg >= cfg.fomo.maxHolderGrowthPct ? "down" : "muted"}>
+                            {hg === null ? "—" : `${pct(hg)}${hg >= cfg.fomo.maxHolderGrowthPct ? " FOMO" : ""}`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -247,13 +296,20 @@ export default function Terminal() {
             <span>realized {usd(view.portfolio.realizedPnl)}</span>
           </h2>
           <div className="body scroll-260">
+            <div className="class-exposure">
+              {ASSET_TABS.filter((tab) => tab.id !== "all").map((tab) => (
+                <span key={tab.id}>
+                  <span className={`pill ${tab.id}`}>{tab.label}</span> {usd(exposureByClass[tab.id as AssetClass] ?? 0)}
+                </span>
+              ))}
+            </div>
             {view.portfolio.positions.length === 0 ? (
               <span className="muted">No open positions.</span>
             ) : (
               <table>
                 <thead>
                   <tr>
-                    <th>Token</th>
+                    <th>Symbol</th>
                     <th>Agent</th>
                     <th>Qty</th>
                     <th>Entry</th>
@@ -261,22 +317,33 @@ export default function Terminal() {
                     <th>Value</th>
                     <th>P&L</th>
                     <th>To stop</th>
+                    <th title={`Strategy time exit after ${MAX_HOLD_TICKS} ticks`}>Held</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[...view.portfolio.positions].reverse().map((p) => {
-                    const mark = prices.get(p.symbol) ?? p.entryPrice;
+                    const inst = bySymbol.get(p.symbol);
+                    const mark = inst?.price ?? p.entryPrice;
+                    const mult = inst?.multiplier ?? 1;
                     const r = mark / p.entryPrice - 1;
+                    const pnlUsd = (mark - p.entryPrice) * p.qty * mult;
                     return (
                       <tr key={p.id}>
-                        <td>{p.symbol}</td>
+                        <td>
+                          {p.symbol} {inst && <span className={`pill ${inst.assetClass}`}>{inst.product}</span>}
+                        </td>
                         <td className="muted">{p.agentId}</td>
-                        <td>{p.qty.toLocaleString("en-US", { maximumFractionDigits: 2 })}</td>
-                        <td>{px(p.entryPrice)}</td>
-                        <td>{px(mark)}</td>
-                        <td>{usd(p.qty * mark)}</td>
-                        <td className={cls(r)}>{pct(r)}</td>
+                        <td>{inst ? fmtQty(p.qty, inst) : p.qty}</td>
+                        <td>{fmtPrice(p.entryPrice, inst)}</td>
+                        <td>{fmtPrice(mark, inst)}</td>
+                        <td>{usd(p.qty * mark * mult)}</td>
+                        <td className={cls(r)}>
+                          {pct(r, inst?.assetClass === "forex" ? 2 : 1)} <span className="muted">{usd(pnlUsd)}</span>
+                        </td>
                         <td className={r - cfg.hardStopPct < 0.05 ? "down" : "muted"}>{((r - cfg.hardStopPct) * 100).toFixed(1)} pts</td>
+                        <td className="muted">
+                          {view.tick - p.openedTick}/{MAX_HOLD_TICKS}
+                        </td>
                       </tr>
                     );
                   })}
@@ -320,7 +387,7 @@ export default function Terminal() {
                   <th>#</th>
                   <th>Time</th>
                   <th>Side</th>
-                  <th>Token</th>
+                  <th>Symbol</th>
                   <th>Notional</th>
                   <th>Price</th>
                   <th>Reason</th>
@@ -342,7 +409,7 @@ export default function Terminal() {
                     <td className={e.order.side === "buy" ? "up" : "down"}>{e.order.side.toUpperCase()}</td>
                     <td>{e.order.symbol}</td>
                     <td>{usd(e.order.notional)}</td>
-                    <td>{px(e.order.price)}</td>
+                    <td>{fmtPrice(e.order.price, bySymbol.get(e.order.symbol))}</td>
                     <td
                       className="muted"
                       style={{ maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", textAlign: "left" }}
@@ -418,7 +485,14 @@ export default function Terminal() {
       </div>
 
       {showSettings && <SettingsModal config={view.riskConfig} onApply={applySettings} onClose={closeSettings} />}
-      {explain && <ExplainModal entry={explain} chainValid={view.stats.ledgerValid} onClose={closeExplain} />}
+      {explain && (
+        <ExplainModal
+          entry={explain}
+          instrument={bySymbol.get(explain.order.symbol)}
+          chainValid={view.stats.ledgerValid}
+          onClose={closeExplain}
+        />
+      )}
 
       <footer className="footer">
         Simulated demo. All prices, wallets, holders and fills are generated locally from a seeded random walk (seed {seed}). No API keys,

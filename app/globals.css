@@ -590,6 +590,66 @@ tbody tr:hover {
   font-size: 10px;
 }
 
+/* Asset-class tabs and pills */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.tab {
+  background: rgba(155, 92, 255, 0.08);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-family: inherit;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+.tab:hover {
+  color: var(--text);
+  border-color: rgba(45, 246, 255, 0.5);
+}
+.tab.active {
+  color: #fff;
+  border-color: var(--cyan);
+  background: rgba(45, 246, 255, 0.14);
+  box-shadow: var(--glow-cyan);
+}
+.tab-count {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.pill {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+.pill.crypto {
+  color: var(--magenta);
+}
+.pill.stock {
+  color: var(--cyan);
+}
+.pill.future {
+  color: var(--amber);
+}
+.pill.forex {
+  color: var(--green);
+}
+.class-exposure {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 8px;
+}
+
 /* Clickable ledger rows */
 tr.clickable {
   cursor: pointer;

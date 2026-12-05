@@ -22,6 +22,12 @@ import { createAgents, type Agent, type AgentState, type EngineStats } from "./a
 import { createRng, nextId, type Rng } from "./rng";
 
 export const STARTING_CASH = 100_000;
+/**
+ * Strategy exit (not a risk rule): close any position held this many ticks so
+ * capital keeps cycling. Without it, low-volatility stocks and FX positions would
+ * rarely hit the -20% stop and cash would stay locked up.
+ */
+export const MAX_HOLD_TICKS = 60;
 /** Simulated slippage applied to every paper fill. */
 const SLIPPAGE = 0.001;
 /** Ticks of equity history kept for the P&L chart. */
@@ -176,6 +182,17 @@ export class SimulationEngine {
     this.recordDecisions(pe.decisions);
     for (const exit of pe.exits) this.executeExit(exit, market);
 
+    // 1b. Strategy time exit for positions that have been open too long.
+    for (const p of this.portfolio.positions) {
+      const held = market.tick - p.openedTick;
+      if (held >= MAX_HOLD_TICKS) {
+        this.executeExit(
+          { positionId: p.id, symbol: p.symbol, fraction: 1, detail: `Time exit: held ${held} ticks (strategy limit ${MAX_HOLD_TICKS})` },
+          market,
+        );
+      }
+    }
+
     // 2. Agents propose.
     const signals: TradeSignal[] = [];
     this.agents.forEach((agent, i) => {
@@ -227,17 +244,27 @@ export class SimulationEngine {
   }
 
   private executeEntry(sig: TradeSignal, ev: EntryEvaluation, market: MarketSnapshot): void {
-    const notional = ev.notional;
-    const token = market.tokens.find((t) => t.symbol === sig.symbol);
-    if (!token) return;
-    const price = token.price * (1 + SLIPPAGE);
-    const qty = notional / price;
+    const inst = market.instruments.find((t) => t.symbol === sig.symbol);
+    if (!inst) return;
+    const price = inst.price * (1 + SLIPPAGE);
+    // Lot-based products buy exactly the lots the risk engine approved; fractional
+    // products spend exactly the approved notional.
+    const qty = inst.lotStep > 0 ? ev.qty : ev.notional / (price * inst.multiplier);
+    const notional = qty * price * inst.multiplier;
     this.portfolio = {
       ...this.portfolio,
       cash: this.portfolio.cash - notional,
       positions: [
         ...this.portfolio.positions,
-        { id: nextId("pos"), symbol: sig.symbol, qty, entryPrice: price, openedAt: market.ts, agentId: sig.agentId },
+        {
+          id: nextId("pos"),
+          symbol: sig.symbol,
+          qty,
+          entryPrice: price,
+          openedAt: market.ts,
+          openedTick: market.tick,
+          agentId: sig.agentId,
+        },
       ],
     };
     this.fill({
@@ -254,7 +281,7 @@ export class SimulationEngine {
         conviction: sig.conviction,
         source: sig.source,
         copySourceUsd: sig.copySourceUsd,
-        marketPrice: token.price,
+        marketPrice: inst.price,
         slippagePct: SLIPPAGE,
         checks: ev.checks,
       },
@@ -263,22 +290,27 @@ export class SimulationEngine {
 
   private executeExit(exit: ExitInstruction, market: MarketSnapshot): void {
     const pos = this.portfolio.positions.find((p) => p.id === exit.positionId);
-    const token = market.tokens.find((t) => t.symbol === exit.symbol);
-    if (!pos || !token) return;
-    const price = token.price * (1 - SLIPPAGE);
-    const qty = pos.qty * exit.fraction;
-    const notional = qty * price;
-    const pnl = (price - pos.entryPrice) * qty;
+    const inst = market.instruments.find((t) => t.symbol === exit.symbol);
+    if (!pos || !inst) return;
+    const price = inst.price * (1 - SLIPPAGE);
+    let qty = pos.qty * exit.fraction;
+    if (inst.lotStep > 0) {
+      // Partial exits round down to whole lots, but always sell at least one lot
+      // so a risk cut is never silently skipped.
+      qty = Math.min(pos.qty, Math.max(inst.lotStep, Math.floor(qty / inst.lotStep) * inst.lotStep));
+    }
+    const notional = qty * price * inst.multiplier;
+    const pnl = (price - pos.entryPrice) * qty * inst.multiplier;
     const remaining = pos.qty - qty;
     const positions =
-      remaining * price < 1
+      remaining * price * inst.multiplier < 1
         ? this.portfolio.positions.filter((p) => p.id !== pos.id)
         : this.portfolio.positions.map((p) => (p.id === pos.id ? { ...p, qty: remaining } : p));
     this.portfolio = { cash: this.portfolio.cash + notional, realizedPnl: this.portfolio.realizedPnl + pnl, positions };
     this.fill({
       id: nextId("ord"),
       ts: market.ts,
-      agentId: "GUARD",
+      agentId: exit.rule ? "GUARD" : "EXEC",
       symbol: exit.symbol,
       side: "sell",
       qty,
@@ -287,11 +319,11 @@ export class SimulationEngine {
       reason: exit.detail,
       rule: exit.rule,
       context: {
-        marketPrice: token.price,
+        marketPrice: inst.price,
         slippagePct: SLIPPAGE,
-        checks: [{ rule: exit.rule, outcome: "fail", detail: exit.detail }],
+        checks: exit.rule ? [{ rule: exit.rule, outcome: "fail", detail: exit.detail }] : [],
         entryPrice: pos.entryPrice,
-        fraction: exit.fraction,
+        fraction: qty / pos.qty,
         realizedPnl: pnl,
       },
     });
@@ -309,7 +341,7 @@ export class SimulationEngine {
     telemetry.emit({
       level: "info",
       type: "exec.fill",
-      message: `PAPER ${this.stats.lastFill} @ ${order.price.toPrecision(4)} (#${entry.seq})`,
+      message: `PAPER ${this.stats.lastFill} @ ${fmtFillPrice(order.price)} (#${entry.seq})`,
     });
   }
 
@@ -348,6 +380,13 @@ export class SimulationEngine {
     const v = this.view();
     for (const l of this.listeners) l(v);
   }
+}
+
+/** Readable price for log lines: no scientific notation for large or tiny prices. */
+function fmtFillPrice(n: number): string {
+  if (n >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  if (n >= 1) return n.toFixed(n >= 100 ? 2 : 4);
+  return n.toPrecision(4);
 }
 
 /** Flat list of "path: old -> new" for changed numeric settings. */

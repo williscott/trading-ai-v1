@@ -1,4 +1,4 @@
-import type { Conviction, MarketSnapshot, PortfolioState, RiskRuleId, Token, TradeSignal } from "../types";
+import type { AssetClass, Conviction, Instrument, MarketSnapshot, PortfolioState, RiskRuleId, TradeSignal } from "../types";
 import { btcDrawdown, holderGrowth, type RiskConfig } from "../adapters/RiskEngine";
 import { gaussian, nextId, pick, type Rng } from "./rng";
 
@@ -55,7 +55,35 @@ export interface Agent {
 
 const ret = (h: number[], n: number) => (h.length > n ? h[h.length - 1] / h[h.length - 1 - n] - 1 : 0);
 const mean = (h: number[]) => h.reduce((a, b) => a + b, 0) / Math.max(1, h.length);
+const std = (h: number[]) => {
+  const m = mean(h);
+  return Math.sqrt(mean(h.map((x) => (x - m) ** 2)));
+};
 const pct = (n: number) => `${n >= 0 ? "+" : ""}${(n * 100).toFixed(1)}%`;
+
+/** Std-dev of 1-tick returns over the last `n` ticks; NaN until there is enough history. */
+function realizedVol(h: number[], n = 30): number {
+  const rets: number[] = [];
+  for (let i = Math.max(1, h.length - n); i < h.length; i++) rets.push(h[i] / h[i - 1] - 1);
+  return rets.length >= 10 ? std(rets) : NaN;
+}
+
+/**
+ * How unusual the last `n`-tick move is for this instrument, in standard deviations.
+ * Lets one threshold work for a meme coin and for EUR/USD alike.
+ */
+function moveZ(t: Instrument, n: number): number {
+  const v = realizedVol(t.priceHistory);
+  return Number.isFinite(v) && v > 0 ? ret(t.priceHistory, n) / (v * Math.sqrt(n)) : 0;
+}
+
+/** Visit instruments starting at a random offset so early symbols aren't always favoured. */
+function rotated(items: Instrument[], rng: Rng): Instrument[] {
+  const k = Math.floor(rng() * items.length);
+  return [...items.slice(k), ...items.slice(0, k)];
+}
+
+const CLASS_LABEL: Record<AssetClass, string> = { crypto: "crypto", stock: "stock", future: "future", forex: "FX" };
 
 /** Base for agents that emit buy signals, with a per-symbol cooldown to avoid spamming. */
 abstract class SignalAgent implements Agent {
@@ -72,18 +100,18 @@ abstract class SignalAgent implements Agent {
 
   protected signal(
     ctx: AgentContext,
-    token: Token,
+    inst: Instrument,
     conviction: Conviction,
     source: TradeSignal["source"],
     reason: string,
     copySourceUsd?: number,
   ): TradeSignal {
-    this.lastSignal.set(token.symbol, ctx.market.tick);
+    this.lastSignal.set(inst.symbol, ctx.market.tick);
     return {
       id: nextId("sig"),
       ts: ctx.market.ts,
       agentId: this.id,
-      symbol: token.symbol,
+      symbol: inst.symbol,
       side: "buy",
       conviction,
       source,
@@ -98,22 +126,28 @@ abstract class SignalAgent implements Agent {
 class ScannerAgent implements Agent {
   readonly id = "SCOUT";
   readonly name = "Scout";
-  readonly role = "Market scanner";
+  readonly role = "Market scanner (all classes)";
   run({ market }: AgentContext): AgentOutput {
-    const movers = [...market.tokens].sort((a, b) => Math.abs(ret(b.priceHistory, 5)) - Math.abs(ret(a.priceHistory, 5)));
-    const top = movers[0];
-    return { status: "scanning", message: `Top 5-tick mover ${top.symbol} ${pct(ret(top.priceHistory, 5))}` };
+    const top = [...market.instruments].sort((a, b) => Math.abs(moveZ(b, 5)) - Math.abs(moveZ(a, 5)))[0];
+    const z = moveZ(top, 5);
+    return {
+      status: "scanning",
+      message: `Most unusual: ${top.symbol} (${CLASS_LABEL[top.assetClass]}) ${pct(ret(top.priceHistory, 5))}, ${Math.abs(z).toFixed(1)}σ`,
+    };
   }
 }
 
 class WhaleCopyAgent extends SignalAgent {
   readonly id = "WHALE";
   readonly name = "Whale";
-  readonly role = "Copy trader (tracked wallets)";
+  readonly role = "Copy trader (crypto wallets)";
   protected cooldownTicks = 15;
   run(ctx: AgentContext): AgentOutput {
     if (ctx.rng() > 0.12) return { status: "scanning", message: "Watching 24 mock leader wallets" };
-    const token = pick(ctx.rng, ctx.market.tokens);
+    const token = pick(
+      ctx.rng,
+      ctx.market.instruments.filter((t) => t.assetClass === "crypto"),
+    );
     if (!this.canSignal(token.symbol, ctx.market.tick)) return { status: "idle", message: `Cooldown on ${token.symbol}` };
     // Leader trade sizes are heavy-tailed; a good share are dust (<$100) that rule 1 filters.
     const size = Math.round(Math.exp(3 + Math.abs(gaussian(ctx.rng)) * 2.2));
@@ -129,50 +163,58 @@ class WhaleCopyAgent extends SignalAgent {
 class MomentumAgent extends SignalAgent {
   readonly id = "MOMO";
   readonly name = "Momo";
-  readonly role = "Momentum";
+  readonly role = "Momentum (all classes)";
   run(ctx: AgentContext): AgentOutput {
-    for (const t of ctx.market.tokens) {
-      const r = ret(t.priceHistory, 5);
-      if (r > 0.06 && this.canSignal(t.symbol, ctx.market.tick)) {
-        const conv: Conviction = r > 0.15 ? "high" : r > 0.1 ? "medium" : "low";
+    for (const t of rotated(ctx.market.instruments, ctx.rng)) {
+      const z = moveZ(t, 5);
+      if (z > 3 && this.canSignal(t.symbol, ctx.market.tick)) {
+        const conv: Conviction = z > 5 ? "high" : z > 4 ? "medium" : "low";
+        const r = ret(t.priceHistory, 5);
         return {
           status: "signal",
-          message: `Breakout ${t.symbol} ${pct(r)}`,
-          signals: [this.signal(ctx, t, conv, "momentum", `5-tick return ${pct(r)}`)],
+          message: `Breakout ${t.symbol} ${pct(r)} (${z.toFixed(1)}σ)`,
+          signals: [this.signal(ctx, t, conv, "momentum", `5-tick move ${pct(r)}, ${z.toFixed(1)}σ for this ${CLASS_LABEL[t.assetClass]}`)],
         };
       }
     }
-    return { status: "scanning", message: "No breakout > 6% in 5 ticks" };
+    return { status: "scanning", message: "No breakout above 3σ" };
   }
 }
 
 class MeanReversionAgent extends SignalAgent {
   readonly id = "REVERT";
   readonly name = "Revert";
-  readonly role = "Mean reversion";
+  readonly role = "Mean reversion (all classes)";
   run(ctx: AgentContext): AgentOutput {
-    for (const t of ctx.market.tokens) {
+    for (const t of rotated(ctx.market.instruments, ctx.rng)) {
       if (t.priceHistory.length < 20) continue;
-      const dev = t.price / mean(t.priceHistory.slice(-20)) - 1;
-      if (dev < -0.08 && this.canSignal(t.symbol, ctx.market.tick)) {
+      const window = t.priceHistory.slice(-20);
+      const sd = std(window);
+      if (sd <= 0) continue;
+      const z = (t.price - mean(window)) / sd;
+      if (z < -2.3 && this.canSignal(t.symbol, ctx.market.tick)) {
+        const dev = t.price / mean(window) - 1;
         return {
           status: "signal",
           message: `${t.symbol} ${pct(dev)} vs 20-tick mean`,
-          signals: [this.signal(ctx, t, "low", "reversion", `Oversold ${pct(dev)}`)],
+          signals: [this.signal(ctx, t, "low", "reversion", `Oversold ${pct(dev)} (${z.toFixed(1)}σ below 20-tick mean)`)],
         };
       }
     }
-    return { status: "scanning", message: "Nothing stretched > 8% below mean" };
+    return { status: "scanning", message: "Nothing stretched 2.3σ below its mean" };
   }
 }
 
 class SentimentAgent extends SignalAgent {
   readonly id = "PULSE";
   readonly name = "Pulse";
-  readonly role = "Social sentiment (mock)";
+  readonly role = "Social sentiment (crypto + stocks)";
   run(ctx: AgentContext): AgentOutput {
-    const t = pick(ctx.rng, ctx.market.tokens);
-    const score = Math.tanh(ret(t.priceHistory, 10) * 8 + gaussian(ctx.rng) * 0.4);
+    const t = pick(
+      ctx.rng,
+      ctx.market.instruments.filter((i) => i.assetClass === "crypto" || i.assetClass === "stock"),
+    );
+    const score = Math.tanh(moveZ(t, 10) * 0.6 + gaussian(ctx.rng) * 0.4);
     if (score > 0.85 && this.canSignal(t.symbol, ctx.market.tick)) {
       return {
         status: "signal",
@@ -187,11 +229,15 @@ class SentimentAgent extends SignalAgent {
 class HolderAnalystAgent implements Agent {
   readonly id = "HOLDR";
   readonly name = "Holdr";
-  readonly role = "Holder flow analyst";
+  readonly role = "Holder flow analyst (crypto)";
   run({ market, riskConfig }: AgentContext): AgentOutput {
     const { lookbackTicks, maxHolderGrowthPct } = riskConfig.fomo;
-    const ranked = market.tokens.map((t) => ({ t, g: holderGrowth(t.holderHistory, lookbackTicks) })).sort((a, b) => b.g - a.g);
+    const ranked = market.instruments
+      .filter((t) => t.holderHistory)
+      .map((t) => ({ t, g: holderGrowth(t.holderHistory!, lookbackTicks) }))
+      .sort((a, b) => b.g - a.g);
     const top = ranked[0];
+    if (!top) return { status: "idle", message: "No holder data" };
     if (top.g >= maxHolderGrowthPct) {
       return { status: "alert", message: `FOMO: ${top.t.symbol} holders ${pct(top.g)} / ${lookbackTicks} ticks` };
     }
@@ -202,13 +248,25 @@ class HolderAnalystAgent implements Agent {
 class LiquidityAgent implements Agent {
   readonly id = "DEPTH";
   readonly name = "Depth";
-  readonly role = "Liquidity / mcap cap";
-  run({ market, riskConfig }: AgentContext): AgentOutput {
-    const thin = [...market.tokens].sort((a, b) => a.marketCap - b.marketCap)[0];
-    const cap = riskConfig.sizing.maxMcapPct;
+  readonly role = "Liquidity / contract size";
+  run({ market, riskConfig, portfolio }: AgentContext): AgentOutput {
+    // Alternate between the thinnest crypto mcap cap and the largest contract size.
+    if (market.tick % 2 === 0) {
+      const thin = market.instruments.filter((t) => t.marketCap !== undefined).sort((a, b) => a.marketCap! - b.marketCap!)[0];
+      const cap = riskConfig.sizing.maxMcapPct;
+      return {
+        status: "scanning",
+        message: `Thinnest ${thin.symbol}: ${+(cap * 100).toFixed(2)}% cap = $${Math.round(thin.marketCap! * cap).toLocaleString("en-US")}`,
+      };
+    }
+    const big = market.instruments
+      .filter((t) => t.assetClass === "future")
+      .map((t) => ({ t, v: t.price * t.multiplier }))
+      .sort((a, b) => b.v - a.v)[0];
+    const tooBig = big.v > portfolio.cash; // cash is what new entries can use
     return {
-      status: "scanning",
-      message: `Thinnest ${thin.symbol}: ${+(cap * 100).toFixed(2)}% cap = $${Math.round(thin.marketCap * cap).toLocaleString("en-US")}`,
+      status: tooBig ? "signal" : "scanning",
+      message: `1 ${big.t.symbol} = $${Math.round(big.v).toLocaleString("en-US")}${tooBig ? " · too big, use micro" : ""}`,
     };
   }
 }
@@ -219,28 +277,52 @@ class ArbitrageAgent extends SignalAgent {
   readonly role = "Cross-venue spread (mock)";
   protected cooldownTicks = 40;
   run(ctx: AgentContext): AgentOutput {
-    const t = pick(ctx.rng, ctx.market.tokens);
-    const spreadBps = Math.abs(gaussian(ctx.rng)) * 40;
-    if (spreadBps > 95 && this.canSignal(t.symbol, ctx.market.tick)) {
+    const t = pick(ctx.rng, ctx.market.instruments);
+    // Typical venue spreads differ a lot by class.
+    const scale = t.assetClass === "crypto" ? 40 : t.assetClass === "stock" ? 6 : t.assetClass === "future" ? 3 : 1.5;
+    const spreadBps = Math.abs(gaussian(ctx.rng)) * scale;
+    if (spreadBps > scale * 2.4 && this.canSignal(t.symbol, ctx.market.tick)) {
       return {
         status: "signal",
-        message: `${t.symbol} spread ${spreadBps.toFixed(0)} bps`,
-        signals: [this.signal(ctx, t, "low", "arbitrage", `Venue spread ${spreadBps.toFixed(0)} bps`)],
+        message: `${t.symbol} spread ${spreadBps.toFixed(1)} bps`,
+        signals: [this.signal(ctx, t, "low", "arbitrage", `Venue spread ${spreadBps.toFixed(1)} bps`)],
       };
     }
-    return { status: "scanning", message: `${t.symbol} spread ${spreadBps.toFixed(0)} bps` };
+    return { status: "scanning", message: `${t.symbol} spread ${spreadBps.toFixed(1)} bps` };
   }
 }
 
-class MacroAgent implements Agent {
+/**
+ * Watches BTC for the drawdown rule, and trades trends in index / commodity
+ * futures. Strong trends get medium or high conviction, which is what lets
+ * micro contracts fit the 8% / 40% tiers while standard contracts stay too big.
+ */
+class MacroAgent extends SignalAgent {
   readonly id = "MACRO";
   readonly name = "Macro";
-  readonly role = "BTC sentinel";
-  run({ market, riskConfig }: AgentContext): AgentOutput {
+  readonly role = "BTC sentinel + futures trend";
+  protected cooldownTicks = 30;
+  run(ctx: AgentContext): AgentOutput {
+    const { market, riskConfig } = ctx;
     const { windowTicks, dropPct } = riskConfig.btcCut;
     const dd = btcDrawdown(market.btc.history, windowTicks);
-    const msg = `BTC $${Math.round(market.btc.price).toLocaleString("en-US")} · ${(dd * 100).toFixed(2)}% off ${windowTicks}-tick high`;
-    return { status: dd >= dropPct ? "alert" : dd >= dropPct * (2 / 3) ? "signal" : "scanning", message: msg };
+    const btcMsg = `BTC $${Math.round(market.btc.price).toLocaleString("en-US")} · ${(dd * 100).toFixed(2)}% off ${windowTicks}-tick high`;
+    if (dd >= dropPct) return { status: "alert", message: btcMsg };
+
+    const futures = market.instruments.filter((t) => t.assetClass === "future" && !t.cryptoLinked);
+    for (const t of rotated(futures, ctx.rng)) {
+      const z = moveZ(t, 20);
+      if (z > 2.2 && this.canSignal(t.symbol, market.tick)) {
+        const conv: Conviction = z > 3.2 ? "high" : "medium";
+        const r = ret(t.priceHistory, 20);
+        return {
+          status: "signal",
+          message: `Trend ${t.symbol} ${pct(r)} / 20 ticks (${z.toFixed(1)}σ)`,
+          signals: [this.signal(ctx, t, conv, "momentum", `20-tick futures trend ${pct(r)}, ${z.toFixed(1)}σ`)],
+        };
+      }
+    }
+    return { status: dd >= dropPct * (2 / 3) ? "signal" : "scanning", message: btcMsg };
   }
 }
 

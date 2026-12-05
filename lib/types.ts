@@ -6,24 +6,43 @@ export type Side = "buy" | "sell";
 export type Conviction = "low" | "medium" | "high";
 export type SignalSource = "copy" | "momentum" | "reversion" | "sentiment" | "arbitrage";
 
-export interface Token {
+export type AssetClass = "crypto" | "stock" | "future" | "forex";
+
+/** Human label for the product type, e.g. "Micro future". */
+export type ProductType = "Crypto token" | "Stock" | "Future" | "Micro future" | "Nano future" | "Forex pair";
+
+/**
+ * Any tradable instrument. Position value = qty × price × multiplier.
+ * Crypto-only fields (supply, marketCap, holders) are absent for other classes.
+ */
+export interface Instrument {
   symbol: string;
   name: string;
+  assetClass: AssetClass;
+  product: ProductType;
   price: number;
-  supply: number;
-  marketCap: number;
-  holders: number;
   /** Most recent last. Bounded length. */
   priceHistory: number[];
-  /** Most recent last. Bounded length. */
-  holderHistory: number[];
+  /** USD value of one unit of qty per 1.0 of price (futures: $ per point; others: 1). */
+  multiplier: number;
+  /** Smallest tradable qty step. 0 = fractional (crypto); 1 = whole shares/contracts; 1000 = forex micro lot. */
+  lotStep: number;
+  /** Price decimals for display. */
+  decimals: number;
+  /** True when the BTC drawdown rule should cover it (crypto tokens and Bitcoin futures). */
+  cryptoLinked: boolean;
+  supply?: number;
+  marketCap?: number;
+  holders?: number;
+  /** Most recent last. Bounded length. Crypto only. */
+  holderHistory?: number[];
 }
 
 export interface MarketSnapshot {
   tick: number;
   ts: number;
   btc: { price: number; history: number[] };
-  tokens: Token[];
+  instruments: Instrument[];
 }
 
 export interface TradeSignal {
@@ -45,6 +64,8 @@ export interface Position {
   qty: number;
   entryPrice: number;
   openedAt: number;
+  /** Market tick when opened, used by the strategy's time exit. */
+  openedTick: number;
   agentId: string;
 }
 
@@ -80,6 +101,8 @@ export interface EntryEvaluation {
   approved: boolean;
   /** Final USD notional after sizing and caps. 0 when rejected. */
   notional: number;
+  /** Quantity to buy (whole lots for lot-based products). 0 when rejected. */
+  qty: number;
   decisions: RiskDecision[];
   /** Every rule evaluated, in order, up to and including any failing rule. */
   checks: RiskCheck[];
@@ -90,7 +113,8 @@ export interface ExitInstruction {
   symbol: string;
   /** Fraction of the current position quantity to sell, 0..1. */
   fraction: number;
-  rule: RiskRuleId;
+  /** Risk rule that forced the exit. Absent for strategy exits (e.g. time exit). */
+  rule?: RiskRuleId;
   detail: string;
 }
 

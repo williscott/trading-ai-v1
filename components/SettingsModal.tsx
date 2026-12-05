@@ -25,7 +25,7 @@ const pctField = (
 const FIELDS: Field[] = [
   {
     key: "copyMin",
-    group: "1 · Copy trade minimum",
+    group: "1 · Copy trade minimum (crypto)",
     label: "Minimum leader trade",
     unit: "$",
     get: (c) => c.copyMinUsd,
@@ -33,14 +33,14 @@ const FIELDS: Field[] = [
   },
   pctField(
     "fomoPct",
-    "2 · FOMO holder guard",
+    "2 · FOMO holder guard (crypto)",
     "Block if holders grow by",
     (c) => c.fomo.maxHolderGrowthPct,
     (c, v) => (c.fomo.maxHolderGrowthPct = v),
   ),
   {
     key: "fomoLook",
-    group: "2 · FOMO holder guard",
+    group: "2 · FOMO holder guard (crypto)",
     label: "…within",
     unit: "ticks",
     get: (c) => c.fomo.lookbackTicks,
@@ -70,7 +70,7 @@ const FIELDS: Field[] = [
   pctField(
     "mcap",
     "3 · Tiered sizing",
-    "Max % of token market cap",
+    "Max % of crypto market cap",
     (c) => c.sizing.maxMcapPct,
     (c, v) => (c.sizing.maxMcapPct = v),
   ),
@@ -84,14 +84,14 @@ const FIELDS: Field[] = [
   ),
   pctField(
     "btcDrop",
-    "5 · BTC drawdown cut",
+    "5 · BTC drawdown cut (crypto + BTC futures)",
     "Trigger when BTC drops",
     (c) => c.btcCut.dropPct,
     (c, v) => (c.btcCut.dropPct = v),
   ),
   {
     key: "btcWin",
-    group: "5 · BTC drawdown cut",
+    group: "5 · BTC drawdown cut (crypto + BTC futures)",
     label: "…from its high over",
     unit: "ticks",
     get: (c) => c.btcCut.windowTicks,
@@ -99,14 +99,14 @@ const FIELDS: Field[] = [
   },
   pctField(
     "btcCut",
-    "5 · BTC drawdown cut",
+    "5 · BTC drawdown cut (crypto + BTC futures)",
     "Cut exposure by",
     (c) => c.btcCut.reduceFraction,
     (c, v) => (c.btcCut.reduceFraction = v),
   ),
   pctField(
     "btcRearm",
-    "5 · BTC drawdown cut",
+    "5 · BTC drawdown cut (crypto + BTC futures)",
     "Resume buying within",
     (c) => c.btcCut.rearmPct,
     (c, v) => (c.btcCut.rearmPct = v),
