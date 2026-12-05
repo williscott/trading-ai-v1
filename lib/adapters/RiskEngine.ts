@@ -7,6 +7,7 @@ import type {
   PortfolioState,
   RiskDecision,
   RiskRuleId,
+  RiskCheck,
   TradeSignal,
 } from "../types";
 import { nextId } from "../sim/rng";
@@ -27,6 +28,8 @@ import { nextId } from "../sim/rng";
  */
 export interface RiskEngine {
   readonly config: RiskConfig;
+  /** Replace thresholds at runtime. Throws if the config fails validateRiskConfig. */
+  setConfig(config: RiskConfig): void;
   evaluateEntry(signal: TradeSignal, market: MarketSnapshot, portfolio: PortfolioState): EntryEvaluation;
   evaluatePortfolio(market: MarketSnapshot, portfolio: PortfolioState): PortfolioEvaluation;
 }
@@ -55,38 +58,90 @@ export const RISK_CONFIG: RiskConfig = {
   btcCut: { dropPct: 0.015, windowTicks: 30, reduceFraction: 0.5, rearmPct: 0.0075 },
 };
 
-export class DefaultRiskEngine implements RiskEngine {
-  /** Latched once a BTC drop triggers, so the 50% cut happens once per drop. */
-  private btcCutActive = false;
+/** Maximum history the mock stream keeps; windows can't look further back. */
+export const MAX_WINDOW_TICKS = 60;
 
-  constructor(readonly config: RiskConfig = RISK_CONFIG) {}
+/** Returns human-readable problems; empty when the config is usable. */
+export function validateRiskConfig(c: RiskConfig): string[] {
+  const errors: string[] = [];
+  const num = (v: number, label: string, min: number, max: number, int = false) => {
+    if (!Number.isFinite(v) || v < min || v > max || (int && !Number.isInteger(v))) {
+      errors.push(`${label} must be ${int ? "a whole number " : ""}between ${min} and ${max}`);
+    }
+  };
+  num(c.copyMinUsd, "Copy trade minimum ($)", 0, 1_000_000);
+  num(c.fomo.maxHolderGrowthPct, "FOMO holder growth limit", 0.01, 5);
+  num(c.fomo.lookbackTicks, "FOMO lookback (ticks)", 1, MAX_WINDOW_TICKS - 1, true);
+  num(c.sizing.low, "Low tier", 0.001, 1);
+  num(c.sizing.medium, "Medium tier", 0.001, 1);
+  num(c.sizing.high, "High tier", 0.001, 1);
+  if (c.sizing.low > c.sizing.medium || c.sizing.medium > c.sizing.high) errors.push("Tiers must be low <= medium <= high");
+  num(c.sizing.maxMcapPct, "Market cap cap", 0.001, 0.5);
+  num(c.hardStopPct, "Hard stop", -0.99, -0.01);
+  num(c.btcCut.dropPct, "BTC drop trigger", 0.001, 0.5);
+  num(c.btcCut.rearmPct, "BTC re-arm level", 0, 0.5);
+  if (c.btcCut.rearmPct >= c.btcCut.dropPct) errors.push("BTC re-arm level must be below the drop trigger");
+  num(c.btcCut.windowTicks, "BTC window (ticks)", 2, MAX_WINDOW_TICKS, true);
+  num(c.btcCut.reduceFraction, "Exposure cut", 0.05, 1);
+  return errors;
+}
+
+export function cloneConfig(c: RiskConfig): RiskConfig {
+  return { ...c, fomo: { ...c.fomo }, sizing: { ...c.sizing }, btcCut: { ...c.btcCut } };
+}
+
+export class DefaultRiskEngine implements RiskEngine {
+  /** Latched once a BTC drop triggers, so the cut happens once per drop. */
+  private btcCutActive = false;
+  private cfg: RiskConfig;
+
+  constructor(config: RiskConfig = RISK_CONFIG) {
+    this.cfg = cloneConfig(config);
+  }
+
+  get config(): RiskConfig {
+    return this.cfg;
+  }
+
+  setConfig(config: RiskConfig): void {
+    const errors = validateRiskConfig(config);
+    if (errors.length) throw new Error(`Invalid risk config: ${errors.join("; ")}`);
+    this.cfg = cloneConfig(config);
+  }
 
   evaluateEntry(signal: TradeSignal, market: MarketSnapshot, portfolio: PortfolioState): EntryEvaluation {
-    const cfg = this.config;
+    const cfg = this.cfg;
     const decisions: RiskDecision[] = [];
+    const checks: RiskCheck[] = [];
+    const pass = (rule: RiskRuleId, detail: string) => checks.push({ rule, outcome: "pass", detail });
     const reject = (rule: RiskRuleId, detail: string): EntryEvaluation => {
+      checks.push({ rule, outcome: "fail", detail });
       decisions.push(this.decision(rule, "reject", signal.symbol, detail, { signalId: signal.id }));
-      return { approved: false, notional: 0, decisions };
+      return { approved: false, notional: 0, decisions, checks };
     };
 
     const token = market.tokens.find((t) => t.symbol === signal.symbol);
     if (!token) return reject("POSITION_SIZING", `Unknown symbol ${signal.symbol}`);
 
     // Rule 5 (entry side): no new buys while a BTC drawdown cut is active, so the
-    // 50% cut isn't immediately bought back. Lifts when the latch re-arms.
+    // cut isn't immediately bought back. Lifts when the latch re-arms.
     if (this.btcCutActive) {
       return reject(
         "BTC_DRAWDOWN_CUT",
         `New buys paused until BTC is within ${pct(cfg.btcCut.rearmPct)} of its ${cfg.btcCut.windowTicks}-tick high`,
       );
     }
+    pass("BTC_DRAWDOWN_CUT", "No BTC drawdown cut active, buying allowed");
 
-    // Rule 1: copy trades must mirror a leader trade of at least $100.
+    // Rule 1: copy trades must mirror a leader trade of at least the minimum.
     if (signal.source === "copy") {
       const src = signal.copySourceUsd ?? 0;
       if (src < cfg.copyMinUsd) {
         return reject("COPY_MIN_SIZE", `Leader trade ${usd(src)} < ${usd(cfg.copyMinUsd)} minimum`);
       }
+      pass("COPY_MIN_SIZE", `Leader trade ${usd(src)} >= ${usd(cfg.copyMinUsd)} minimum`);
+    } else {
+      checks.push({ rule: "COPY_MIN_SIZE", outcome: "n/a", detail: "Not a copy trade" });
     }
 
     // Rule 2: FOMO holder guard. Block if holders grew too fast in the lookback window.
@@ -97,8 +152,12 @@ export class DefaultRiskEngine implements RiskEngine {
         `Holders +${pct(growth)} in ${cfg.fomo.lookbackTicks} ticks (limit ${pct(cfg.fomo.maxHolderGrowthPct)})`,
       );
     }
+    pass(
+      "FOMO_HOLDER_GUARD",
+      `Holders ${growth >= 0 ? "+" : "-"}${pct(Math.abs(growth))} in ${cfg.fomo.lookbackTicks} ticks, under the ${pct(cfg.fomo.maxHolderGrowthPct)} limit`,
+    );
 
-    // Rule 3: 5/8/40% of equity by conviction, capped at 3% of market cap
+    // Rule 3: tiered % of equity by conviction, capped at a % of market cap
     // (including what we already hold in that token) and by available cash.
     const equity = portfolioEquity(market, portfolio);
     const tierPct = cfg.sizing[signal.conviction];
@@ -114,31 +173,19 @@ export class DefaultRiskEngine implements RiskEngine {
 
     if (notional < desired) {
       const capBy = notional === mcapRoom ? `${pct(cfg.sizing.maxMcapPct)} mcap cap (${usd(mcapRoom)})` : "available cash";
-      decisions.push(
-        this.decision(
-          "POSITION_SIZING",
-          "resize",
-          signal.symbol,
-          `${signal.conviction} tier ${pct(tierPct)} = ${usd(desired)} -> ${usd(notional)} by ${capBy}`,
-          { signalId: signal.id },
-        ),
-      );
+      const detail = `${signal.conviction} tier ${pct(tierPct)} = ${usd(desired)} -> ${usd(notional)} by ${capBy}`;
+      checks.push({ rule: "POSITION_SIZING", outcome: "capped", detail });
+      decisions.push(this.decision("POSITION_SIZING", "resize", signal.symbol, detail, { signalId: signal.id }));
     } else {
-      decisions.push(
-        this.decision(
-          "POSITION_SIZING",
-          "approve",
-          signal.symbol,
-          `${signal.conviction} tier ${pct(tierPct)} of equity = ${usd(notional)}`,
-          { signalId: signal.id },
-        ),
-      );
+      const detail = `${signal.conviction} tier ${pct(tierPct)} of equity = ${usd(notional)}`;
+      pass("POSITION_SIZING", detail);
+      decisions.push(this.decision("POSITION_SIZING", "approve", signal.symbol, detail, { signalId: signal.id }));
     }
-    return { approved: true, notional, decisions };
+    return { approved: true, notional, decisions, checks };
   }
 
   evaluatePortfolio(market: MarketSnapshot, portfolio: PortfolioState): PortfolioEvaluation {
-    const cfg = this.config;
+    const cfg = this.cfg;
     const decisions: RiskDecision[] = [];
     const exits: ExitInstruction[] = [];
     const prices = new Map(market.tokens.map((t) => [t.symbol, t.price]));

@@ -18,6 +18,12 @@ MarketStreamProvider ──► 12 agents ──► RiskEngine ──► paper fi
 
 Agents can only **propose** buy signals. The RiskEngine approves, resizes or rejects every entry and can force exits on open positions. All of it runs in the browser from a seeded random walk (`lib/sim/rng.ts`), so a given seed replays identically.
 
+## Features
+
+- **Equity / P&L chart:** the last 600 ticks of equity against the starting-cash line, with red markers where the BTC drawdown cut fired, plus high, low and max drawdown.
+- **Explain this trade:** click any execution-ledger row for a plain-English breakdown: which agent proposed it and why, every risk check (pass / capped / fail), fill price with slippage, realized P&L for sales, and the ledger hash chain.
+- **Risk settings:** the **Settings** button edits every threshold of the 5 rules while the simulation runs. Inputs are validated (e.g. tiers must be low ≤ medium ≤ high, the BTC re-arm level must be below the trigger), every change is written to Telemetry, and settings carry over when you press Reset. They are not saved after a page reload.
+
 ## The 12 agents (`lib/sim/agents.ts`)
 
 | ID | Role | Emits signals |

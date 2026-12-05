@@ -69,11 +69,20 @@ export interface RiskDecision {
   positionId?: string;
 }
 
+/** Result of one rule for one signal, kept so every fill can be explained later. */
+export interface RiskCheck {
+  rule: RiskRuleId;
+  outcome: "pass" | "fail" | "capped" | "n/a";
+  detail: string;
+}
+
 export interface EntryEvaluation {
   approved: boolean;
   /** Final USD notional after sizing and caps. 0 when rejected. */
   notional: number;
   decisions: RiskDecision[];
+  /** Every rule evaluated, in order, up to and including any failing rule. */
+  checks: RiskCheck[];
 }
 
 export interface ExitInstruction {
@@ -103,6 +112,22 @@ export interface Order {
   notional: number;
   reason: string;
   rule?: RiskRuleId;
+  /** Why this order happened, for the "explain this trade" view. */
+  context?: OrderContext;
+}
+
+export interface OrderContext {
+  conviction?: Conviction;
+  source?: SignalSource;
+  copySourceUsd?: number;
+  /** Market price before simulated slippage. */
+  marketPrice: number;
+  slippagePct: number;
+  checks: RiskCheck[];
+  /** Sells only. */
+  entryPrice?: number;
+  fraction?: number;
+  realizedPnl?: number;
 }
 
 export interface LedgerEntry {

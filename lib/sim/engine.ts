@@ -1,12 +1,14 @@
 import type { MarketStreamProvider } from "../adapters/MarketStreamProvider";
 import { MockMarketStream } from "../adapters/MarketStreamProvider";
 import type { RiskEngine } from "../adapters/RiskEngine";
-import { DefaultRiskEngine, portfolioEquity, portfolioExposure } from "../adapters/RiskEngine";
+import { DefaultRiskEngine, cloneConfig, portfolioEquity, portfolioExposure, validateRiskConfig } from "../adapters/RiskEngine";
+import type { RiskConfig } from "../adapters/RiskEngine";
 import type { ExecutionLedger } from "../adapters/ExecutionLedger";
 import { InMemoryExecutionLedger } from "../adapters/ExecutionLedger";
 import type { TelemetrySink } from "../adapters/TelemetrySink";
 import { InMemoryTelemetrySink } from "../adapters/TelemetrySink";
 import type {
+  EntryEvaluation,
   ExitInstruction,
   LedgerEntry,
   MarketSnapshot,
@@ -22,6 +24,13 @@ import { createRng, nextId, type Rng } from "./rng";
 export const STARTING_CASH = 100_000;
 /** Simulated slippage applied to every paper fill. */
 const SLIPPAGE = 0.001;
+/** Ticks of equity history kept for the P&L chart. */
+const EQUITY_HISTORY = 600;
+
+export interface EquityPoint {
+  tick: number;
+  equity: number;
+}
 
 export interface Adapters {
   market: MarketStreamProvider;
@@ -45,6 +54,11 @@ export interface EngineView {
   ledger: LedgerEntry[];
   telemetry: TelemetryEvent[];
   stats: EngineStats;
+  /** Equity per tick, oldest first, bounded to EQUITY_HISTORY points. */
+  equityHistory: EquityPoint[];
+  /** Ticks at which a BTC drawdown cut fired (within the equity history window). */
+  btcCutTicks: number[];
+  riskConfig: RiskConfig;
   adapterNames: Record<keyof Adapters, string>;
 }
 
@@ -74,6 +88,8 @@ export class SimulationEngine {
   };
   private btcDrawdownPct = 0;
   private btcCutActive = false;
+  private equityHistory: EquityPoint[] = [];
+  private btcCutTicks: number[] = [];
   private listeners = new Set<(v: EngineView) => void>();
   private unsubscribe: () => void;
 
@@ -87,6 +103,7 @@ export class SimulationEngine {
     };
     this.agentStates = this.agents.map((a) => ({ id: a.id, name: a.name, role: a.role, status: "idle", message: "Booting…", signals: 0 }));
     this.unsubscribe = this.adapters.market.subscribe((s) => this.onTick(s));
+    this.equityHistory = [{ tick: this.adapters.market.snapshot().tick, equity: STARTING_CASH }];
     this.adapters.telemetry.emit({ level: "info", type: "engine.start", message: "Simulation started in DEMO mode. No live orders." });
   }
 
@@ -112,6 +129,26 @@ export class SimulationEngine {
     this.adapters.market.step();
   }
 
+  /**
+   * Change risk thresholds while running. Returns validation errors instead of
+   * applying an invalid config. Every change is written to telemetry for audit.
+   */
+  setRiskConfig(config: RiskConfig): string[] {
+    const errors = validateRiskConfig(config);
+    if (errors.length) return errors;
+    const before = cloneConfig(this.adapters.risk.config);
+    this.adapters.risk.setConfig(config);
+    const changes = diffConfig(before, config);
+    this.adapters.telemetry.metric("RiskConfigChanged", 1);
+    this.adapters.telemetry.emit({
+      level: "warn",
+      type: "risk.config",
+      message: changes.length ? `Risk settings changed: ${changes.join(", ")}` : "Risk settings re-applied (no changes)",
+    });
+    this.notify();
+    return [];
+  }
+
   dispose(): void {
     this.stop();
     this.unsubscribe();
@@ -127,11 +164,12 @@ export class SimulationEngine {
     this.btcDrawdownPct = pe.btcDrawdownPct;
     if (pe.btcCutActive && !this.btcCutActive) {
       this.stats.btcCuts += 1;
+      this.btcCutTicks.push(market.tick);
       telemetry.metric("BtcCutTriggered", 1);
       telemetry.emit({
         level: "warn",
         type: "risk.btc_cut",
-        message: `BTC drawdown ${(pe.btcDrawdownPct * 100).toFixed(2)}% → exposure cut 50%`,
+        message: `BTC drawdown ${(pe.btcDrawdownPct * 100).toFixed(2)}% → exposure cut ${Math.round(risk.config.btcCut.reduceFraction * 100)}%`,
       });
     }
     this.btcCutActive = pe.btcCutActive;
@@ -141,7 +179,7 @@ export class SimulationEngine {
     // 2. Agents propose.
     const signals: TradeSignal[] = [];
     this.agents.forEach((agent, i) => {
-      const out = agent.run({ market, portfolio: this.portfolio, stats: this.stats, rng: this.rng });
+      const out = agent.run({ market, portfolio: this.portfolio, stats: this.stats, rng: this.rng, riskConfig: risk.config });
       const prev = this.agentStates[i];
       const emitted = out.signals ?? [];
       this.agentStates[i] = { ...prev, status: out.status, message: out.message, signals: prev.signals + emitted.length };
@@ -153,8 +191,14 @@ export class SimulationEngine {
       telemetry.metric("SignalsEmitted", 1);
       const ev = risk.evaluateEntry(sig, market, this.portfolio);
       this.recordDecisions(ev.decisions);
-      if (ev.approved) this.executeEntry(sig, ev.notional, market);
+      if (ev.approved) this.executeEntry(sig, ev, market);
     }
+
+    // 4. Record equity for the P&L chart.
+    this.equityHistory.push({ tick: market.tick, equity: portfolioEquity(market, this.portfolio) });
+    if (this.equityHistory.length > EQUITY_HISTORY) this.equityHistory.splice(0, this.equityHistory.length - EQUITY_HISTORY);
+    const oldest = this.equityHistory[0].tick;
+    this.btcCutTicks = this.btcCutTicks.filter((t) => t >= oldest);
 
     telemetry.metric("TickLatencyMs", Date.now() - t0, "Milliseconds");
     this.notify();
@@ -182,7 +226,8 @@ export class SimulationEngine {
     this.decisions = [...ds.slice().reverse(), ...this.decisions].slice(0, 80);
   }
 
-  private executeEntry(sig: TradeSignal, notional: number, market: MarketSnapshot): void {
+  private executeEntry(sig: TradeSignal, ev: EntryEvaluation, market: MarketSnapshot): void {
+    const notional = ev.notional;
     const token = market.tokens.find((t) => t.symbol === sig.symbol);
     if (!token) return;
     const price = token.price * (1 + SLIPPAGE);
@@ -205,6 +250,14 @@ export class SimulationEngine {
       price,
       notional,
       reason: sig.reason,
+      context: {
+        conviction: sig.conviction,
+        source: sig.source,
+        copySourceUsd: sig.copySourceUsd,
+        marketPrice: token.price,
+        slippagePct: SLIPPAGE,
+        checks: ev.checks,
+      },
     });
   }
 
@@ -233,6 +286,14 @@ export class SimulationEngine {
       notional,
       reason: exit.detail,
       rule: exit.rule,
+      context: {
+        marketPrice: token.price,
+        slippagePct: SLIPPAGE,
+        checks: [{ rule: exit.rule, outcome: "fail", detail: exit.detail }],
+        entryPrice: pos.entryPrice,
+        fraction: exit.fraction,
+        realizedPnl: pnl,
+      },
     });
   }
 
@@ -271,6 +332,9 @@ export class SimulationEngine {
       ledger: this.adapters.ledger.entries().slice(-40).reverse(),
       telemetry: this.adapters.telemetry.recentEvents(40),
       stats: { ...this.stats, ruleHits: { ...this.stats.ruleHits } },
+      equityHistory: this.equityHistory.slice(),
+      btcCutTicks: this.btcCutTicks.slice(),
+      riskConfig: cloneConfig(this.adapters.risk.config),
       adapterNames: {
         market: this.adapters.market.name,
         risk: "DefaultRiskEngine (5 rules)",
@@ -284,4 +348,19 @@ export class SimulationEngine {
     const v = this.view();
     for (const l of this.listeners) l(v);
   }
+}
+
+/** Flat list of "path: old -> new" for changed numeric settings. */
+function diffConfig(a: RiskConfig, b: RiskConfig): string[] {
+  const out: string[] = [];
+  const walk = (x: Record<string, unknown>, y: Record<string, unknown>, prefix: string) => {
+    for (const k of Object.keys(y)) {
+      const xv = x[k];
+      const yv = y[k];
+      if (typeof yv === "object" && yv !== null) walk(xv as Record<string, unknown>, yv as Record<string, unknown>, `${prefix}${k}.`);
+      else if (xv !== yv) out.push(`${prefix}${k} ${String(xv)} -> ${String(yv)}`);
+    }
+  };
+  walk(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, "");
+  return out;
 }

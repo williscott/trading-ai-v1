@@ -1,5 +1,5 @@
 import type { Conviction, MarketSnapshot, PortfolioState, RiskRuleId, Token, TradeSignal } from "../types";
-import { btcDrawdown, holderGrowth } from "../adapters/RiskEngine";
+import { btcDrawdown, holderGrowth, type RiskConfig } from "../adapters/RiskEngine";
 import { gaussian, nextId, pick, type Rng } from "./rng";
 
 export type AgentStatus = "idle" | "scanning" | "signal" | "alert";
@@ -36,6 +36,8 @@ export interface AgentContext {
   portfolio: PortfolioState;
   stats: EngineStats;
   rng: Rng;
+  /** Live risk thresholds, so monitoring agents report against current limits. */
+  riskConfig: RiskConfig;
 }
 
 export interface AgentOutput {
@@ -186,10 +188,13 @@ class HolderAnalystAgent implements Agent {
   readonly id = "HOLDR";
   readonly name = "Holdr";
   readonly role = "Holder flow analyst";
-  run({ market }: AgentContext): AgentOutput {
-    const ranked = market.tokens.map((t) => ({ t, g: holderGrowth(t.holderHistory, 10) })).sort((a, b) => b.g - a.g);
+  run({ market, riskConfig }: AgentContext): AgentOutput {
+    const { lookbackTicks, maxHolderGrowthPct } = riskConfig.fomo;
+    const ranked = market.tokens.map((t) => ({ t, g: holderGrowth(t.holderHistory, lookbackTicks) })).sort((a, b) => b.g - a.g);
     const top = ranked[0];
-    if (top.g >= 0.3) return { status: "alert", message: `FOMO: ${top.t.symbol} holders ${pct(top.g)} / 10 ticks` };
+    if (top.g >= maxHolderGrowthPct) {
+      return { status: "alert", message: `FOMO: ${top.t.symbol} holders ${pct(top.g)} / ${lookbackTicks} ticks` };
+    }
     return { status: "scanning", message: `Fastest holder growth ${top.t.symbol} ${pct(top.g)}` };
   }
 }
@@ -198,11 +203,12 @@ class LiquidityAgent implements Agent {
   readonly id = "DEPTH";
   readonly name = "Depth";
   readonly role = "Liquidity / mcap cap";
-  run({ market }: AgentContext): AgentOutput {
+  run({ market, riskConfig }: AgentContext): AgentOutput {
     const thin = [...market.tokens].sort((a, b) => a.marketCap - b.marketCap)[0];
+    const cap = riskConfig.sizing.maxMcapPct;
     return {
       status: "scanning",
-      message: `Thinnest ${thin.symbol}: 3% cap = $${Math.round(thin.marketCap * 0.03).toLocaleString("en-US")}`,
+      message: `Thinnest ${thin.symbol}: ${+(cap * 100).toFixed(2)}% cap = $${Math.round(thin.marketCap * cap).toLocaleString("en-US")}`,
     };
   }
 }
@@ -230,10 +236,11 @@ class MacroAgent implements Agent {
   readonly id = "MACRO";
   readonly name = "Macro";
   readonly role = "BTC sentinel";
-  run({ market }: AgentContext): AgentOutput {
-    const dd = btcDrawdown(market.btc.history, 30);
-    const msg = `BTC $${Math.round(market.btc.price).toLocaleString("en-US")} · ${(dd * 100).toFixed(2)}% off 30-tick high`;
-    return { status: dd >= 0.015 ? "alert" : dd >= 0.01 ? "signal" : "scanning", message: msg };
+  run({ market, riskConfig }: AgentContext): AgentOutput {
+    const { windowTicks, dropPct } = riskConfig.btcCut;
+    const dd = btcDrawdown(market.btc.history, windowTicks);
+    const msg = `BTC $${Math.round(market.btc.price).toLocaleString("en-US")} · ${(dd * 100).toFixed(2)}% off ${windowTicks}-tick high`;
+    return { status: dd >= dropPct ? "alert" : dd >= dropPct * (2 / 3) ? "signal" : "scanning", message: msg };
   }
 }
 

@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { SimulationEngine, STARTING_CASH, type EngineView } from "@/lib/sim/engine";
-import { RISK_CONFIG } from "@/lib/adapters/RiskEngine";
-import type { RiskRuleId } from "@/lib/types";
+import { DefaultRiskEngine, RISK_CONFIG, type RiskConfig } from "@/lib/adapters/RiskEngine";
+import type { LedgerEntry, RiskRuleId } from "@/lib/types";
+import EquityChart from "./EquityChart";
+import ExplainModal from "./ExplainModal";
+import SettingsModal from "./SettingsModal";
 
 const SPEEDS: Record<string, number> = { "1x": 600, "2x": 300, "4x": 150 };
 
@@ -12,29 +15,31 @@ const usd = (n: number, digits = 0) =>
 const pct = (n: number, digits = 1) => `${n >= 0 ? "+" : ""}${(n * 100).toFixed(digits)}%`;
 const px = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(3) : n.toPrecision(3));
 const time = (ts: number) => new Date(ts).toLocaleTimeString("en-US", { hour12: false });
+/** Fraction -> percent number without float noise (0.07 -> 7). */
+const p100 = (n: number) => +(n * 100).toFixed(2);
 const cls = (n: number) => (n > 0 ? "up" : n < 0 ? "down" : "muted");
 
-const RULES: { id: RiskRuleId; name: string; desc: string }[] = [
+const rulesFor = (cfg: RiskConfig): { id: RiskRuleId; name: string; desc: string }[] => [
   {
     id: "COPY_MIN_SIZE",
     name: "1 · Copy trade minimum",
-    desc: `Ignore copy trades unless the leader's trade is ≥ ${usd(RISK_CONFIG.copyMinUsd)}.`,
+    desc: `Ignore copy trades unless the leader's trade is ≥ ${usd(cfg.copyMinUsd)}.`,
   },
   {
     id: "FOMO_HOLDER_GUARD",
     name: "2 · FOMO holder guard",
-    desc: `Block entries when holders grew ≥ ${RISK_CONFIG.fomo.maxHolderGrowthPct * 100}% within ${RISK_CONFIG.fomo.lookbackTicks} ticks.`,
+    desc: `Block entries when holders grew ≥ ${p100(cfg.fomo.maxHolderGrowthPct)}% within ${cfg.fomo.lookbackTicks} ticks.`,
   },
   {
     id: "POSITION_SIZING",
     name: "3 · Tiered sizing + mcap cap",
-    desc: `Low/medium/high conviction = ${RISK_CONFIG.sizing.low * 100}/${RISK_CONFIG.sizing.medium * 100}/${RISK_CONFIG.sizing.high * 100}% of equity, capped at ${RISK_CONFIG.sizing.maxMcapPct * 100}% of token market cap.`,
+    desc: `Low/medium/high conviction = ${p100(cfg.sizing.low)}/${p100(cfg.sizing.medium)}/${p100(cfg.sizing.high)}% of equity, capped at ${p100(cfg.sizing.maxMcapPct)}% of token market cap.`,
   },
-  { id: "HARD_STOP", name: "4 · Hard stop", desc: `Close any position at ${RISK_CONFIG.hardStopPct * 100}% from entry.` },
+  { id: "HARD_STOP", name: "4 · Hard stop", desc: `Close any position at ${p100(cfg.hardStopPct)}% from entry.` },
   {
     id: "BTC_DRAWDOWN_CUT",
     name: "5 · BTC drawdown cut",
-    desc: `Cut all exposure ${RISK_CONFIG.btcCut.reduceFraction * 100}% when BTC drops ${RISK_CONFIG.btcCut.dropPct * 100}% from its ${RISK_CONFIG.btcCut.windowTicks}-tick high, and pause new buys until it recovers.`,
+    desc: `Cut all exposure ${p100(cfg.btcCut.reduceFraction)}% when BTC drops ${p100(cfg.btcCut.dropPct)}% from its ${cfg.btcCut.windowTicks}-tick high, and pause new buys until it recovers.`,
   },
 ];
 
@@ -43,9 +48,13 @@ export default function Terminal() {
   const [view, setView] = useState<EngineView | null>(null);
   const [speed, setSpeed] = useState("1x");
   const [seed, setSeed] = useState(42);
+  const [showSettings, setShowSettings] = useState(false);
+  const [explain, setExplain] = useState<LedgerEntry | null>(null);
+  // Custom risk settings survive Reset, so the new run uses them too.
+  const riskConfigRef = useRef<RiskConfig>(RISK_CONFIG);
 
   useEffect(() => {
-    const engine = new SimulationEngine(seed);
+    const engine = new SimulationEngine(seed, { risk: new DefaultRiskEngine(riskConfigRef.current) });
     engineRef.current = engine;
     const unsub = engine.subscribe(setView);
     engine.start(SPEEDS[speed]);
@@ -56,6 +65,14 @@ export default function Terminal() {
     // Speed changes are applied without rebuilding the engine (see below).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seed]);
+
+  const applySettings = useCallback((c: RiskConfig) => {
+    const errors = engineRef.current?.setRiskConfig(c) ?? ["Simulation not running"];
+    if (errors.length === 0) riskConfigRef.current = c;
+    return errors;
+  }, []);
+  const closeSettings = useCallback(() => setShowSettings(false), []);
+  const closeExplain = useCallback(() => setExplain(null), []);
 
   const changeSpeed = (s: string) => {
     setSpeed(s);
@@ -74,6 +91,8 @@ export default function Terminal() {
   const engine = engineRef.current;
   const pnl = view.equity - STARTING_CASH;
   const prices = new Map(view.market.tokens.map((t) => [t.symbol, t.price]));
+  const cfg = view.riskConfig;
+  const RULES = rulesFor(cfg);
 
   return (
     <main className="term">
@@ -91,6 +110,7 @@ export default function Terminal() {
             ))}
           </select>
           <button onClick={() => setSeed((s) => s + 1)}>Reset</button>
+          <button onClick={() => setShowSettings(true)}>Settings</button>
         </div>
         <div className="kpis">
           <Kpi label="Tick" value={String(view.tick)} />
@@ -98,7 +118,9 @@ export default function Terminal() {
           <Kpi
             label="BTC drawdown"
             value={`-${(view.btcDrawdownPct * 100).toFixed(2)}%`}
-            className={view.btcDrawdownPct >= RISK_CONFIG.btcCut.dropPct ? "down" : view.btcDrawdownPct >= 0.01 ? "warn" : ""}
+            className={
+              view.btcDrawdownPct >= cfg.btcCut.dropPct ? "down" : view.btcDrawdownPct >= cfg.btcCut.dropPct * (2 / 3) ? "warn" : ""
+            }
           />
           <Kpi label="Equity" value={usd(view.equity)} />
           <Kpi label="P&L" value={`${usd(pnl)} (${pct(pnl / STARTING_CASH)})`} className={cls(pnl)} />
@@ -109,12 +131,24 @@ export default function Terminal() {
 
       {view.btcCutActive && (
         <div className="banner">
-          BTC DRAWDOWN CUT ACTIVE: exposure was cut {RISK_CONFIG.btcCut.reduceFraction * 100}% and new buys are paused until BTC is back
-          within {RISK_CONFIG.btcCut.rearmPct * 100}% of its high.
+          BTC DRAWDOWN CUT ACTIVE: exposure was cut {p100(cfg.btcCut.reduceFraction)}% and new buys are paused until BTC is back within{" "}
+          {p100(cfg.btcCut.rearmPct)}% of its high.
         </div>
       )}
 
       <div className="grid">
+        <section className="panel span-12">
+          <h2>
+            <span>Equity / P&amp;L</span>
+            <span>
+              last {view.equityHistory.length} ticks · {usd(pnl)} ({pct(pnl / STARTING_CASH)})
+            </span>
+          </h2>
+          <div className="body">
+            <EquityChart points={view.equityHistory} cutTicks={view.btcCutTicks} start={STARTING_CASH} />
+          </div>
+        </section>
+
         <section className="panel span-12">
           <h2>
             <span>Agents (12)</span>
@@ -153,9 +187,9 @@ export default function Terminal() {
                   <th>5t</th>
                   <th>Trend</th>
                   <th>Mcap</th>
-                  <th>3% cap</th>
+                  <th>{p100(cfg.sizing.maxMcapPct)}% cap</th>
                   <th>Holders</th>
-                  <th>Δ holders 10t</th>
+                  <th>Δ holders {cfg.fomo.lookbackTicks}t</th>
                 </tr>
               </thead>
               <tbody>
@@ -163,7 +197,7 @@ export default function Terminal() {
                   const h = t.priceHistory;
                   const r5 = h.length > 5 ? h[h.length - 1] / h[h.length - 6] - 1 : 0;
                   const hh = t.holderHistory;
-                  const hg = hh.length > 1 ? hh[hh.length - 1] / hh[Math.max(0, hh.length - 11)] - 1 : 0;
+                  const hg = hh.length > 1 ? hh[hh.length - 1] / hh[Math.max(0, hh.length - 1 - cfg.fomo.lookbackTicks)] - 1 : 0;
                   return (
                     <tr key={t.symbol}>
                       <td>
@@ -175,11 +209,11 @@ export default function Terminal() {
                         <Spark data={h} />
                       </td>
                       <td>{usd(t.marketCap)}</td>
-                      <td className="muted">{usd(t.marketCap * RISK_CONFIG.sizing.maxMcapPct)}</td>
+                      <td className="muted">{usd(t.marketCap * cfg.sizing.maxMcapPct)}</td>
                       <td>{t.holders.toLocaleString("en-US")}</td>
-                      <td className={hg >= RISK_CONFIG.fomo.maxHolderGrowthPct ? "down" : "muted"}>
+                      <td className={hg >= cfg.fomo.maxHolderGrowthPct ? "down" : "muted"}>
                         {pct(hg)}
-                        {hg >= RISK_CONFIG.fomo.maxHolderGrowthPct ? " FOMO" : ""}
+                        {hg >= cfg.fomo.maxHolderGrowthPct ? " FOMO" : ""}
                       </td>
                     </tr>
                   );
@@ -242,9 +276,7 @@ export default function Terminal() {
                         <td>{px(mark)}</td>
                         <td>{usd(p.qty * mark)}</td>
                         <td className={cls(r)}>{pct(r)}</td>
-                        <td className={r - RISK_CONFIG.hardStopPct < 0.05 ? "down" : "muted"}>
-                          {((r - RISK_CONFIG.hardStopPct) * 100).toFixed(1)} pts
-                        </td>
+                        <td className={r - cfg.hardStopPct < 0.05 ? "down" : "muted"}>{((r - cfg.hardStopPct) * 100).toFixed(1)} pts</td>
                       </tr>
                     );
                   })}
@@ -275,7 +307,7 @@ export default function Terminal() {
 
         <section className="panel span-7">
           <h2>
-            <span>Execution ledger</span>
+            <span>Execution ledger · click a row to explain</span>
             <span>
               height {view.stats.ledgerHeight} · head {view.stats.ledgerHead} ·{" "}
               <span className={view.stats.ledgerValid ? "up" : "down"}>{view.stats.ledgerValid ? "chain verified" : "CHAIN BROKEN"}</span>
@@ -297,7 +329,14 @@ export default function Terminal() {
               </thead>
               <tbody>
                 {view.ledger.map((e) => (
-                  <tr key={e.seq}>
+                  <tr
+                    key={e.seq}
+                    className="clickable"
+                    tabIndex={0}
+                    onClick={() => setExplain(e)}
+                    onKeyDown={(k: { key: string }) => (k.key === "Enter" || k.key === " ") && setExplain(e)}
+                    title="Explain this trade"
+                  >
                     <td>{e.seq}</td>
                     <td className="muted">{time(e.ts)}</td>
                     <td className={e.order.side === "buy" ? "up" : "down"}>{e.order.side.toUpperCase()}</td>
@@ -377,6 +416,9 @@ export default function Terminal() {
           </div>
         </section>
       </div>
+
+      {showSettings && <SettingsModal config={view.riskConfig} onApply={applySettings} onClose={closeSettings} />}
+      {explain && <ExplainModal entry={explain} chainValid={view.stats.ledgerValid} onClose={closeExplain} />}
 
       <footer className="footer">
         Simulated demo. All prices, wallets, holders and fills are generated locally from a seeded random walk (seed {seed}). No API keys,
