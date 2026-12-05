@@ -119,9 +119,10 @@ export class MockMarketStream implements MarketStreamProvider {
     const prev = this.state;
     const rng = this.rng;
 
-    // BTC: low-vol walk. ~1.25% chance per tick to start a 5-tick shock of
-    // roughly -0.45%/tick (about -2.2% total) so the BTC drawdown rule fires.
-    if (this.btcShockTicks === 0 && rng() < 0.0125) this.btcShockTicks = 5;
+    // BTC: low-vol walk. ~0.6% chance per tick to start a 5-tick shock of
+    // roughly -0.45%/tick (about -2.2% total) so the BTC drawdown rule fires
+    // every couple of minutes at 1x without keeping buys paused most of the time.
+    if (this.btcShockTicks === 0 && rng() < 0.006) this.btcShockTicks = 5;
     // Weak pull toward the start price keeps long sessions from trending away.
     let btcRet = gaussian(rng) * 0.0009 + (BTC_START / prev.btc.price - 1) * 0.01;
     if (this.btcShockTicks > 0) {
