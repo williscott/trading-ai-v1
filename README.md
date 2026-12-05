@@ -8,6 +8,8 @@ npm run dev      # http://localhost:3000
 npm run build
 ```
 
+Hosting: works on Vercel or AWS Amplify Hosting. `amplify.yml` holds the Amplify build settings.
+
 ## How a tick flows
 
 ```
